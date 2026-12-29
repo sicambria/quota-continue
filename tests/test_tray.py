@@ -219,9 +219,10 @@ class TrayStateTests(unittest.TestCase):
             self.assertEqual(ct.read_message(td, "claude"), "global msg")
             state = ct.load_state(td)
             self.assertNotIn("off:", ct.status_line(state))  # off not shown
-            self.assertNotIn("claude", ct.visible_apps(state))
-            self.assertNotIn("codex", ct.visible_apps(state))  # disabled above
-            self.assertIn("opencode-cli", ct.visible_apps(state))
+            # all apps remain in state (menu lists all, incl. disabled,
+            # so they can be re-activated from the tray)
+            self.assertEqual(set(state["apps"]), set(ct.APPS))
+            self.assertFalse(state["apps"]["claude"]["enabled"])
 
     def test_detect_opencode_cli_and_desktop(self):
         with tempfile.TemporaryDirectory() as td:
