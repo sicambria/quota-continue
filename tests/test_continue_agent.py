@@ -156,6 +156,10 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(ca.classify_app("claude"), "claude")
         self.assertEqual(ca.classify_app("/home/u/.opencode/bin/opencode"),
                          "opencode-cli")
+        self.assertEqual(ca.classify_app("/usr/lib/claude-desktop/claude-desktop"),
+                         "claude-desktop")
+        self.assertEqual(ca.classify_app("/opt/codex-app/codex-desktop"),
+                         "codex-desktop")
 
     def test_per_app_config_gates_message_and_delays(self):
         import io

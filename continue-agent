@@ -131,12 +131,18 @@ def read_enabled(path):
         return True
 
 
-APPS = ("codex", "claude", "opencode-cli", "opencode-desktop")
+APPS = ("codex", "codex-desktop", "claude", "claude-desktop",
+        "opencode-cli", "opencode-desktop")
+CODEX_KINDS = ("codex", "codex-desktop")
 
 
 def classify_app(argv0):
     """App kind for a wrapped command base name."""
     base = os.path.basename(argv0 or "").lower()
+    if base == "codex-desktop":
+        return "codex-desktop"
+    if base == "claude-desktop":
+        return "claude-desktop"
     if base.startswith("codex"):
         return "codex"
     if base.startswith("claude"):
@@ -703,7 +709,8 @@ class Wrapper:
     def poll_sessions(self):
         if self.args.no_session_file or not self.enabled:
             return
-        if self.app_kind in ("claude", "opencode-cli", "opencode-desktop"):
+        if self.app_kind in ("claude", "claude-desktop",
+                            "opencode-cli", "opencode-desktop"):
             return  # Codex session files must never trigger other apps
         sessions_dir = self.args.sessions_dir or \
             os.path.expanduser("~/.codex/sessions")
@@ -731,7 +738,7 @@ class Wrapper:
         scheduled one (1s jitter exists between writers). Output fires
         for Codex: session file must still report a stopped session.
         """
-        if self.args.no_session_file or self.app_kind != "codex":
+        if self.args.no_session_file or self.app_kind not in CODEX_KINDS:
             return True
         cur = find_codex_reset(self._sessions_dir(), os.getcwd(),
                                min_mtime=self.launch_time - 2)
@@ -842,7 +849,7 @@ class Wrapper:
             minute_epoch += 86400
             if minute_epoch - now_ts > 5 * 3600:
                 return  # stale replay, not a live stop
-        if self.app_kind == "codex" and not self.args.no_session_file:
+        if self.app_kind in CODEX_KINDS and not self.args.no_session_file:
             # Cross-check: session file must agree this is the live stop.
             cur = find_codex_reset(self._sessions_dir(), os.getcwd(),
                                    min_mtime=self.launch_time - 2)
@@ -978,7 +985,7 @@ class Wrapper:
                         self.check_script_updated()
                         self.check_awaiting_resume()
                         if self.output_lockout_until \
-                                and self.app_kind == "codex" \
+                                and self.app_kind in CODEX_KINDS \
                                 and not self.args.no_session_file \
                                 and find_codex_reset(self._sessions_dir(),
                                                      os.getcwd(),
@@ -1005,7 +1012,7 @@ class Wrapper:
                     ep = episode if episode is not None else (
                         resets if resets is not None else fire)
                     if src == "codex session file" \
-                            and self.app_kind == "codex":
+                            and self.app_kind in CODEX_KINDS:
                         status, detail = codex_socket_deliver_default(
                             os.getcwd(), self.message, resets,
                             idem_key=f"continue-agent:{resets}:{int(fire) // 60}")

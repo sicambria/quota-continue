@@ -1,7 +1,7 @@
 # quota-continue
 
 Auto-type `continue` into an AI-agent terminal **3–10 minutes (random) after
-its usage-limit reset**, on Linux/Wayland/GNOME. Codex, Claude Code and
+its usage-limit reset**, on Linux/Wayland/GNOME. Codex (CLI + GUI), Claude Code (CLI + GUI) and
 OpenCode (CLI + Desktop) are configurable individually; a tray app shows
 state, per-app/per-window toggles, and the next scheduled continue.
 
@@ -98,7 +98,8 @@ Top-bar icon shows state: `emblem-ok` + next-fire time label when enabled,
   re-read it live). Equivalent CLI: `./continue-tray --message "keep going"`.
   A wrapper's `--message` flag overrides the config for that launch only.
 - **Apps** — enable/disable each app independently: **Codex CLI**,
-  **Claude Code CLI**, **OpenCode CLI**, **OpenCode Desktop**. Stored under
+  **Codex GUI**, **Claude Code CLI**, **Claude GUI**, **OpenCode CLI**,
+  **OpenCode Desktop**. Stored under
   `"apps"` in `config.json`; each app may also override `message`,
   `min_delay_seconds`, `max_delay_seconds`. Priority for message:
   wrapper `--message` > per-app message > global message > `continue`.

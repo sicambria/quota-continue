@@ -78,13 +78,18 @@ def write_enabled(state_dir, enabled):
     os.replace(tmp, path)
 
 
-APPS = ("codex", "claude", "opencode-cli", "opencode-desktop")
+APPS = ("codex", "codex-desktop", "claude", "claude-desktop",
+        "opencode-cli", "opencode-desktop")
 APP_LABELS = {
     "codex": "Codex CLI",
+    "codex-desktop": "Codex GUI",
     "claude": "Claude Code CLI",
+    "claude-desktop": "Claude GUI",
     "opencode-cli": "OpenCode CLI",
     "opencode-desktop": "OpenCode Desktop",
 }
+DESKTOP_APPS = ("codex-desktop", "claude-desktop", "opencode-desktop")
+CODEX_KINDS = ("codex", "codex-desktop")
 
 
 def read_config(state_dir):
@@ -364,9 +369,10 @@ def load_state(state_dir, now=None):
 def classify_app(comm, cmdline, has_pts):
     """App kind for a detected process, or None if not an interactive agent.
 
-    codex -> Codex CLI, claude -> Claude Code CLI,
-    opencode with a pts -> OpenCode CLI, opencode without -> OpenCode Desktop.
-    Electron children (--type=...), `opencode serve`/daemons are excluded.
+    codex/claude with pts -> CLI; codex Electron GUI (no pts, codex-app/
+    .asar markers) -> Codex GUI; claude-desktop main -> Claude GUI;
+    opencode with pts -> OpenCode CLI, without -> OpenCode Desktop.
+    Electron children (--type=...), serve/app-server daemons excluded.
     """
     cl = (cmdline or "").lower()
     if "--type=" in cl:
@@ -376,7 +382,15 @@ def classify_app(comm, cmdline, has_pts):
     comm = (comm or "").lower()
     if base == "opencode-pty" or comm == "opencode-pty":
         return None
+    toks = set(parts)
+    if base == "claude-desktop" or comm == "claude-desktop":
+        return "claude-desktop"
     if base.startswith("codex") or comm == "codex":
+        if "codex-code-mode" in base or "app-server" in toks:
+            return None  # daemon/host process, no window
+        if not has_pts and ("codex-app" in cl or "codex-desktop" in cl
+                            or ".asar" in cl):
+            return "codex-desktop"
         return "codex"
     if base.startswith("claude") or comm == "claude":
         return "claude"
@@ -423,7 +437,7 @@ def detect_agents(proc_root="/proc", exclude_pids=()):
         app = classify_app(comm, cmd, has_pts)
         if app is None:
             continue
-        if not has_pts and app != "opencode-desktop":
+        if not has_pts and app not in DESKTOP_APPS:
             continue  # no pts and not a desktop GUI = daemon/helper
         try:
             cwd = os.readlink(os.path.join(base, "cwd"))
@@ -611,7 +625,7 @@ def deliver_to_window(pts_path, text, app=None, cwd=None, resets=None,
     Returns "codex-socket" | "retry-later" | "resumed" | "tiocsti" |
     "ydotool-focused" | "uinput-focused" | None.
     """
-    if app == "codex" and cwd:
+    if app in CODEX_KINDS and cwd:
         ca = _ca()
         if ca is not None:
             status, detail = ca.codex_socket_deliver_default(
@@ -804,7 +818,7 @@ def filter_visible_windows(state, agents, state_dir):
             f"unwrapped:{agent['pid']}", False) \
             or identity_armed(state_dir, agent.get("app"),
                               agent.get("cwd"))
-        if armed or agent.get("app") == "codex":
+        if armed or agent.get("app") in CODEX_KINDS:
             unwrapped.append(agent)
     return wrapped, unwrapped
 
@@ -1083,7 +1097,10 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                 or identity_armed(state_dir, agent.get("app"),
                                   agent.get("cwd"))
             loc = agent["tty"] or "desktop window"
-            note = ("send to focused" if agent.get("app") == "codex"
+            _app = agent.get("app")
+            note = ("socket delivery" if _app in CODEX_KINDS
+                    else "focused delivery (opt-in)"
+                    if _app in DESKTOP_APPS
                     else "wrap for auto-reset detection")
             label = (f"{agent['cmd']} · pid {agent['pid']} · {loc}"
                      f" (unwrapped — {note})")
@@ -1152,7 +1169,7 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                 continue
             if not state["apps"].get(agent.get("app"), {}).get("enabled", True):
                 continue  # app disabled in Apps menu/config
-            if agent.get("app") != "codex":
+            if agent.get("app") not in CODEX_KINDS:
                 continue  # only Codex exposes exact resets_at; wrap others
             if not agent["cwd"]:
                 continue
@@ -1218,7 +1235,7 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
             if now >= fire:
                 resets = sched.get("resets")
                 # Re-verify: still stopped by the 5h limit at this reset?
-                if ca is not None and agent.get("app") == "codex":
+                if ca is not None and agent.get("app") in CODEX_KINDS:
                     cur = ca.find_codex_reset(sessions_dir, agent["cwd"])
                     if cur is None or resets is None or \
                             abs(cur - resets) > 180:
@@ -1255,7 +1272,7 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                 if resets:
                     seen_resets.setdefault(pid, set()).add(resets)
                 if method and method != "resumed":
-                    if agent.get("app") == "codex" and resets:
+                    if agent.get("app") in CODEX_KINDS and resets:
                         awaiting[pid] = (resets, now + 180)
                     tray_log(state_dir, f"pid {pid}: sent {msg!r} via {method}")
                     notify("continue-agent",
@@ -1324,7 +1341,7 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
             _st = load_state(state_dir)
             _ag = next((a for a in unwrapped_agents(_st)
                         if a["pid"] == req.get("pid")), None)
-            delay = 0 if (_ag and _ag.get("app") == "codex") else 10
+            delay = 0 if (_ag and _ag.get("app") in CODEX_KINDS) else 10
             pending_test[0] = {"pid": req.get("pid"), "nonce": req["nonce"],
                                "at": now + delay}
             if delay:
@@ -1460,12 +1477,12 @@ def execute_send_test(state_dir, pid):
     if agent is None:
         return {"pid": pid, "message": msg, "method": None,
                 "error": "no agent window with that pid"}
-    if not agent.get("tty") and agent.get("app") != "opencode-desktop":
+    if not agent.get("tty") and agent.get("app") not in DESKTOP_APPS:
         return {"pid": pid, "message": msg, "method": None,
                 "error": "agent has no pts"}
     resets = None
     ca = _ca()
-    if ca is not None and agent.get("app") == "codex" and agent.get("cwd"):
+    if ca is not None and agent.get("app") in CODEX_KINDS and agent.get("cwd"):
         resets = ca.find_codex_reset(
             os.path.expanduser("~/.codex/sessions"), agent["cwd"])
     method = deliver_to_window(

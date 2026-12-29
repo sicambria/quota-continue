@@ -183,6 +183,17 @@ class TrayStateTests(unittest.TestCase):
         self.assertIsNone(c("opencode", "opencode --type=renderer", False))
         self.assertIsNone(c("claude-desktop", "claude-desktop --type=zygote", False))
         self.assertIsNone(c("bash", "bash", True))
+        # GUI apps
+        self.assertEqual(c("claude-desktop",
+                           "/usr/lib/claude-desktop/claude-desktop", False),
+                         "claude-desktop")
+        self.assertEqual(c("codex", "/opt/codex-app/codex", False),
+                         "codex-desktop")
+        self.assertEqual(c("codex", "/opt/codex/resources/app.asar", False),
+                         "codex-desktop")
+        self.assertIsNone(c("codex", "/x/bin/codex app-server --listen unix://", False))
+        self.assertIsNone(c("codex-code-mode", "/x/bin/codex-code-mode-host", False))
+        self.assertEqual(c("codex", "/x/bin/codex --yolo", True), "codex")
 
     def test_apps_config_roundtrip_and_priority(self):
         with tempfile.TemporaryDirectory() as td:
@@ -305,12 +316,18 @@ class TrayStateTests(unittest.TestCase):
             {"pid": 4, "starttime": "40", "app": "opencode-cli",
              "cwd": "/w"},
             {"pid": 5, "starttime": "50", "app": "claude", "cwd": "/w"},
+            {"pid": 6, "starttime": "60", "app": "codex-desktop",
+             "cwd": "/w"},
+            {"pid": 7, "starttime": "70", "app": "claude-desktop",
+             "cwd": "/w"},
         ]
         with tempfile.TemporaryDirectory() as td:
             wrapped, unwrapped = ct.filter_visible_windows(
                 state, agents, td)
         self.assertEqual([i["pid"] for i in wrapped], [1])  # claude inst hidden (off+disabled)
-        self.assertEqual([a["pid"] for a in unwrapped], [3])  # codex only; opencode unarmed+unschedulable hidden
+        # codex + codex-desktop schedulable shown; opencode unarmed hidden;
+        # claude GUI here is app-off in this fixture's apps map -> hidden
+        self.assertEqual([a["pid"] for a in unwrapped], [3, 6])
 
     def test_about_constants_public_repo(self):
         self.assertEqual(ct.REPO_URL,
