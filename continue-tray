@@ -45,6 +45,7 @@ import sys
 import termios
 import threading
 import time
+import types
 
 STALE_SECONDS = 10
 VERSION = "1.0.0"
@@ -96,13 +97,33 @@ GUI_ORIGINATORS = ("Codex Desktop", "codex_work_desktop")
 CODEX_KINDS = ("codex", "codex-desktop")
 
 
+_CONFIG_CACHE = {}  # path -> last successfully parsed config
+
+
+def _fail_closed_config():
+    """Corrupt config with no last-good known: sends + focused typing
+    OFF (defaults would re-enable disabled apps and flip the
+    focused_typing kill switch on)."""
+    return {"apps": {a: {"enabled": False} for a in APPS},
+            "focused_typing": False}
+
+
 def read_config(state_dir):
+    """Config with last-good fallback. Missing file = defaults (fresh
+    install); corrupt/non-dict file = last-good, else fail-closed."""
+    path = os.path.join(state_dir, "config.json")
     try:
-        with open(os.path.join(state_dir, "config.json")) as f:
+        with open(path) as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        _CONFIG_CACHE.pop(path, None)
         return {}
+    except (OSError, ValueError):
+        return _CONFIG_CACHE.get(path) or _fail_closed_config()
+    if isinstance(data, dict):
+        _CONFIG_CACHE[path] = data
+        return data
+    return _CONFIG_CACHE.get(path) or _fail_closed_config()
 
 
 def _read_config_strict(state_dir):
@@ -199,11 +220,20 @@ def set_app_field(state_dir, app, **fields):
 
 def app_delays(cfg, app, lo, hi):
     e = app_entry(cfg, app)
-    if isinstance(e.get("min_delay_seconds"), int):
+    lo_set = type(e.get("min_delay_seconds")) is int
+    hi_set = type(e.get("max_delay_seconds")) is int
+    if lo_set:
         lo = e["min_delay_seconds"]
-    if isinstance(e.get("max_delay_seconds"), int):
+    if hi_set:
         hi = e["max_delay_seconds"]
-    return sorted((lo, hi))
+    lo, hi = max(0, lo), max(0, hi)  # negative delays fire before reset
+    if lo_set and not hi_set and lo > hi:
+        hi = lo  # app min alone (900) must not become 600-900 via swap
+    elif hi_set and not lo_set and hi < lo:
+        lo = hi
+    elif hi < lo:
+        lo, hi = hi, lo
+    return [lo, hi]
 
 
 def read_message(state_dir, app=None):
@@ -272,8 +302,10 @@ def relaunch_command(launch):
     cwd = launch.get("cwd") or ""
     if not argv:
         return None
+    _wflags = launch.get("wrapper_argv") or []
     inner = [os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "continue-agent"), "--"] + list(argv)
+                          "continue-agent")] + list(_wflags) \
+        + ["--"] + list(argv)
     if shutil.which("ptyxis"):
         return ["ptyxis", "--new-window", "-d", cwd, "--"] + inner
     if shutil.which("gnome-terminal"):
@@ -319,6 +351,16 @@ def target_armed(targets, new_key, legacy_key, default):
     if new_key in targets:
         return bool(targets[new_key])
     return bool(targets.get(legacy_key, default))
+
+
+def explicit_target_armed(targets, new_key, legacy_key):
+    """Explicit per-window choice if present, else None (no choice made).
+    An explicit disarm must override persisted identity auto-arm."""
+    if new_key in targets:
+        return bool(targets[new_key])
+    if legacy_key in targets:
+        return bool(targets[legacy_key])
+    return None
 
 
 def _prune_dead_targets(targets):
@@ -658,7 +700,7 @@ def key_events(text):
 _UINPUT_LAST_ERROR = [None]
 
 
-def uinput_type(text):
+def uinput_type(text, before_enter=None):
     """Type text via a virtual keyboard (/dev/uinput) into the FOCUSED window.
 
     Modern path only (kernel docs order): SET_EVBIT/SET_KEYBIT with plain
@@ -688,6 +730,7 @@ def uinput_type(text):
         ioctl0(UI_SET_EVBIT, EV_KEY)
         used = {code for code, _ in key_events(text)}
         used.add(KEYCODES["leftshift"])
+        used.add(KEYCODES["enter"])  # emitted below; unregistered keys drop
         for code in sorted(used):
             ioctl0(UI_SET_KEYBIT, code)
         step[0] = "ioctl UI_DEV_SETUP"
@@ -704,6 +747,13 @@ def uinput_type(text):
             emit(code, value)
             time.sleep(0.015)
         time.sleep(0.3)
+        if before_enter is not None and not before_enter():
+            _UINPUT_LAST_ERROR[0] = "focus lost before Enter; not submitting"
+            try:
+                ioctl0(UI_DEV_DESTROY)
+            except (OSError, struct.error):
+                pass
+            return False
         emit(KEYCODES["enter"], 1)
         emit(KEYCODES["enter"], 0)
         time.sleep(0.05)
@@ -732,7 +782,12 @@ SENT_LIKE = ("codex-socket", "tiocsti", "ydotool-focused", "uinput-focused")
 
 
 def _layouts():
-    """Configured input-source layouts via gsettings (cached 60s)."""
+    """Configured input-source layouts via gsettings (cached 60s).
+
+    Parses full (type, id) tuples: xkb ids keep variants ('us+dvorak',
+    'de+nodeadkeys') because variants remap letters; non-xkb sources
+    (IBus engines etc.) become '__unknown__' so callers fail closed.
+    """
     now = time.monotonic()
     if _LAYOUT_CACHE[0] is not None and now - _LAYOUT_CACHE[1] < 60:
         return _LAYOUT_CACHE[0]
@@ -741,7 +796,9 @@ def _layouts():
         out = subprocess.run(
             ["gsettings", "get", "org.gnome.desktop.input-sources",
              "sources"], capture_output=True, text=True, timeout=3)
-        layouts = re.findall(r"'([a-z]{2})'", out.stdout)
+        for typ, src_id in re.findall(
+                r"\('([^']*)',\s*'([^']*)'\)", out.stdout or ""):
+            layouts.append(src_id if typ == "xkb" else "__unknown__")
     except Exception:
         pass
     _LAYOUT_CACHE[0], _LAYOUT_CACHE[1] = layouts, now
@@ -750,24 +807,35 @@ def _layouts():
 
 _LAYOUT_CACHE = [None, 0.0]
 
-
-def _layout_is_hu():
-    return any(l.startswith("hu") for l in _layouts())
+# Latin xkb layout bases whose keymap _focused_text_ok models. Anything
+# else (Cyrillic/Greek/CJK xkb, IBus, empty/unparsable) fails closed:
+# physical keycodes would produce non-Latin characters.
+_LATIN_LAYOUTS = {"us", "gb", "au", "ca", "ie", "hu", "de", "fr", "be",
+                  "es", "it", "pt", "nl", "dk", "se", "no", "fi", "pl",
+                  "cz", "sk", "hr", "si", "ch", "at"}  # no 'tr': I key -> ı
 
 
 def _focused_text_ok(text):
     """Reject text focused typing cannot reproduce on this layout.
 
-    US layout: full _CHAR_TO_KEY map. Any non-US layout: letters and
-    spaces only, minus y/z (hu/de swap varies), minus a/q/w/m on fr/be.
+    US layout: full _CHAR_TO_KEY map. Any other known Latin layout:
+    letters and spaces only, minus y/z (hu/de swap varies), minus
+    a/q/w/m on fr/be. Unknown/empty layout: refuse (fail closed).
     """
     layouts = _layouts()
+    if not layouts or "__unknown__" in layouts:
+        return "unknown keyboard layout; refusing focused typing"
+    if any(l.split("+")[0] not in _LATIN_LAYOUTS for l in layouts):
+        return f"unsupported keyboard layout {layouts}; refusing"
+    if any(v not in ("nodeadkeys", "deadkeys")
+           for l in layouts for v in l.split("+")[1:]):
+        return f"unsupported layout variant {layouts}; refusing"
     non_us = [l for l in layouts if l != "us"]
     if not non_us:
         bad = [ch for ch in text if ch not in _CHAR_TO_KEY]
         return f"untypable characters: {bad!r}" if bad else None
     banned = set("yYzZ")
-    if any(l in ("fr", "be") for l in non_us):
+    if any(l.split("+")[0] in ("fr", "be") for l in non_us):
         banned |= set("aqwmAQWM")
     for ch in text:
         if ch == " ":
@@ -791,9 +859,26 @@ def _session_locked():
         return True
 
 
+_ATSPI_LOCK = threading.Lock()
+
+
 def _window_focused(pid):
+    # Serialize AT-SPI access: GTK thread and send-test worker threads
+    # both call this; Atspi.init/tree walks are not thread-safe (#10).
+    with _ATSPI_LOCK:
+        return _window_focused_inner(pid)
+
+
+def _window_focused_inner(pid):
     """True if the target app's window currently has keyboard focus
-    (AT-SPI), False if found but unfocused, None if unknown."""
+    (AT-SPI), False if found but unfocused, None if unknown.
+
+    Matches the AT-SPI app pid exactly, so this only passes when the
+    agent pid IS the GUI app pid (Codex/Claude/OpenCode Desktop). For
+    terminal agents the window owner is the terminal emulator (an
+    ancestor), so this returns None and focused fallback never fires
+    for them — matching the ancestor would verify the terminal app,
+    not the specific tab, and could type into the wrong tab."""
     try:
         import gi
         gi.require_version("Atspi", "2.0")
@@ -831,8 +916,10 @@ def deliver_exact(pts_path, text, app=None, cwd=None, resets=None,
                   allow_early=False, idem_key=None, thread_id=None):
     """Exact-target delivery: Codex socket, then TIOCSTI. No focused typing.
 
-    Returns "codex-socket" | "limited" | "active" | "ambiguous" |
-    "unknown" (terminal socket outcomes: caller must NOT type) |
+    Returns "codex-socket" | "limited" | "retry" | "active" |
+    "ambiguous" | "unknown" (terminal socket outcomes: caller must
+    NOT type; 'retry' is transient-failure-before-send, bounded retry
+    on the socket path only) |
     "tiocsti" | None (nothing delivered; focused fallback may apply).
     """
     if app in CODEX_KINDS and cwd:
@@ -843,24 +930,38 @@ def deliver_exact(pts_path, text, app=None, cwd=None, resets=None,
                 idem_key=idem_key, thread_id=thread_id)
             if status == "sent":
                 return "codex-socket"
-            if status in ("limited", "active", "ambiguous", "unknown"):
+            if status in ("limited", "retry", "active", "ambiguous",
+                          "unknown"):
                 return status
             _SOCKET_LAST_ERROR[0] = f"{status}: {detail}"[:200]
-            # not_sent_safe: fall through to tiocsti
+            # not_sent_safe only: fall through to tiocsti
     if pts_path and tiocsti_inject(pts_path, text):
         return "tiocsti"
     return None
 
 
-def deliver_focused(text):
+def deliver_focused(text, focus_pid=None):
     """Focused-window typing (ydotool, then uinput). Never falls through
-    after input may have been emitted (no double-typing)."""
+    after input may have been emitted (no double-typing).
+
+    focus_pid: re-verify AT-SPI focus of this pid immediately before
+    the first key and again before Enter (checks here are slow, so a
+    caller-side check alone races an alt-tab). None = unverifiable
+    caller (legacy); focused typing then relies on the caller's check.
+    """
     err = _focused_text_ok(text)
     if err:
         _SOCKET_LAST_ERROR[0] = err
         return None
     if _session_locked():
         _SOCKET_LAST_ERROR[0] = "session locked; refusing focused typing"
+        return None
+
+    def _still_focused():
+        return focus_pid is None or _window_focused(focus_pid) is True
+
+    if not _still_focused():
+        _SOCKET_LAST_ERROR[0] = "target window lost focus; refusing typing"
         return None
     if shutil.which("ydotool"):
         try:
@@ -871,13 +972,18 @@ def deliver_focused(text):
             return None
         except (FileNotFoundError, PermissionError) as e:
             _SOCKET_LAST_ERROR[0] = f"ydotool spawn: {e!r}"
-            return uinput_type(text) and "uinput-focused" or None
+            return uinput_type(text, before_enter=_still_focused) \
+                and "uinput-focused" or None
         except (OSError, subprocess.SubprocessError) as e:
             _SOCKET_LAST_ERROR[0] = f"ydotool spawn: {e!r}"
             return None
         if r1.returncode != 0:
             _SOCKET_LAST_ERROR[0] = f"ydotool type rc={r1.returncode}"
             return None  # may have partially typed: never fall through
+        if not _still_focused():
+            _SOCKET_LAST_ERROR[0] = \
+                "focus lost after typing; Enter not sent"
+            return None
         try:
             r2 = subprocess.run(["ydotool", "key", "28:1", "28:0"],
                                 timeout=15, check=False)
@@ -888,7 +994,7 @@ def deliver_focused(text):
             return "ydotool-focused"
         _SOCKET_LAST_ERROR[0] = f"ydotool key rc={r2.returncode}"
         return None
-    if uinput_type(text):
+    if uinput_type(text, before_enter=_still_focused):
         return "uinput-focused"
     return None
 
@@ -967,13 +1073,16 @@ def load_tray_state(state_dir):
 
 def save_tray_state(state_dir, seen_resets, schedules=None):
     _atomic_json(os.path.join(state_dir, "tray-state.json"), {
-        "seen_resets": {str(k): sorted(v) for k, v in seen_resets.items()},
+        "seen_resets": {str(k): sorted(
+            v, key=lambda x: (0, x, "") if isinstance(x, (int, float))
+            else (1, 0, str(x))) for k, v in seen_resets.items()},
         "schedules": [
             {"pid": pid, "fire": s["fire"], "resets": s.get("resets"),
              "agent": s["agent"], "attempted": bool(s.get("attempted")),
              "thread_id": s.get("thread_id"),
              "thread_cwd": s.get("thread_cwd"),
              "focus_defers": s.get("focus_defers", 0),
+             "retry_until": s.get("retry_until"),
              "warned_at": s.get("warned_at")}
             for pid, s in (schedules or {}).items()],
     })
@@ -982,7 +1091,8 @@ def save_tray_state(state_dir, seen_resets, schedules=None):
 def write_send_request(state_dir, pid):
     nonce = f"{pid}:{time.time_ns()}"
     _atomic_json(os.path.join(state_dir, "send-request.json"),
-                 {"pid": pid, "nonce": nonce, "ts": time.time()})
+                 {"pid": pid, "nonce": nonce, "ts": time.time(),
+                  "starttime": _raw_starttime(pid)})
     return nonce
 
 
@@ -1066,11 +1176,11 @@ def filter_visible_windows(state, agents, state_dir):
     for agent in agents:
         if not app_on(agent.get("app")):
             continue
-        armed = target_armed(
+        _exp = explicit_target_armed(
             targets, unwrapped_key(agent["pid"], agent.get("starttime")),
-            f"unwrapped:{agent['pid']}", False) \
-            or identity_armed(state_dir, agent.get("app"),
-                              agent.get("cwd"))
+            f"unwrapped:{agent['pid']}")
+        armed = _exp if _exp is not None else identity_armed(
+            state_dir, agent.get("app"), agent.get("cwd"))
         if armed or agent.get("app") in CODEX_KINDS:
             unwrapped.append(agent)
     return wrapped, unwrapped
@@ -1112,6 +1222,453 @@ def _load_wrapper_module():
 
 # -- GUI ------------------------------------------------------------------------------
 
+def _gui_probe_worker(ca, sessions_dir, state_dir, pid, starttime, box):
+    """Socket probe for a Codex GUI thread, off the GTK thread."""
+    try:
+        client = ca.CodexSocket()
+        try:
+            cands, _act, th = ca._stopped_candidates(
+                client.call, None, originators=GUI_ORIGINATORS)
+            if len(cands) != 1:
+                box.update(pid=pid, starttime=starttime, resets=None,
+                           thread_id=None, thread_cwd=None)
+                return
+            limits = client.call("account/rateLimits/read", None) or {}
+            prim = (limits.get("rateLimits") or {}).get("primary") or {}
+            resets = prim.get("resetsAt") or \
+                ca.find_codex_reset(sessions_dir, th.get("cwd"))
+            box.update(pid=pid, starttime=starttime, resets=resets,
+                       thread_id=cands[0], thread_cwd=th.get("cwd"))
+        finally:
+            client.close()
+    except Exception as e:
+        tray_log(state_dir, f"codex-gui poll failed: {e!r}")
+        box.update(pid=pid, starttime=starttime, resets=None,
+                   thread_id=None, thread_cwd=None)
+
+
+def _seen_key(agent):
+    return f"{agent['pid']}:{agent.get('starttime') or 0}"
+
+
+def _poll_unwrapped(ctx, state, agents, now):
+    """Arm-time scheduling for unwrapped agents via session files/socket."""
+    if ctx.ca is None or now - ctx.last_poll[0] < 5:
+        return
+    ctx.last_poll[0] = now
+    targets = state["targets"]
+
+    def _armed(agent):
+        _exp = explicit_target_armed(
+            targets,
+            unwrapped_key(agent["pid"], agent.get("starttime")),
+            f"unwrapped:{agent['pid']}")
+        return _exp if _exp is not None else identity_armed(
+            ctx.state_dir, agent.get("app"), agent.get("cwd"))
+
+    live = {a["pid"]: a for a in agents}
+    for pid in list(ctx.schedules):
+        agent = live.get(pid)
+        sched_agent = ctx.schedules[pid].get("agent") or {}
+        if agent is None or not _armed(agent) \
+                or agent.get("starttime") != sched_agent.get("starttime") \
+                or agent.get("cwd") != sched_agent.get("cwd") \
+                or agent.get("tty") != sched_agent.get("tty"):
+            _ev = ctx.schedules[pid].get("cancel_event")  # stop worker (#6)
+            if _ev is not None:
+                _ev.set()
+            ctx.schedules.pop(pid, None)  # gone, disarmed, or pid reused
+    if not state["enabled"]:
+        save_tray_state(ctx.state_dir, ctx.seen_resets, ctx.schedules)
+        return
+    cfg = read_config(ctx.state_dir)
+    # Refuse to schedule when several Codex windows share one cwd:
+    # session matching is by cwd, so any of them could fire.
+    cwd_counts = {}
+    for a in agents:
+        if a.get("app") in CODEX_KINDS:
+            cwd_counts[a.get("cwd")] = cwd_counts.get(a.get("cwd"), 0) + 1
+    # A wrapped Codex session in the same cwd makes cwd matching
+    # ambiguous for unwrapped agents too (H6): count it as well.
+    for inst in state.get("instances") or []:
+        if inst.get("app") in CODEX_KINDS and inst.get("cwd"):
+            c = inst["cwd"]
+            cwd_counts[c] = cwd_counts.get(c, 0) + 1
+    multi_cwds = {c for c, n in cwd_counts.items() if n > 1}
+    for c in multi_cwds:
+        if not ctx.cwd_multi_warned.get(c):
+            ctx.cwd_multi_warned[c] = True
+            tray_log(ctx.state_dir,
+                     f"multiple Codex windows in {c}: not scheduling "
+                     f"(ambiguous cwd matching)")
+    for c in list(ctx.cwd_multi_warned):
+        if c not in multi_cwds:
+            ctx.cwd_multi_warned.pop(c, None)
+    for agent in agents:
+        pid = agent["pid"]
+        if not _armed(agent) or pid in ctx.schedules:
+            continue
+        if not state["apps"].get(agent.get("app"), {}).get("enabled", True):
+            continue  # app disabled in Apps menu/config
+        app = agent.get("app")
+        if app not in CODEX_KINDS:
+            continue  # only Codex exposes exact resets; wrap others
+        if agent.get("cwd") in multi_cwds:
+            continue
+        skey = _seen_key(agent)
+        thread_id = None
+        thread_cwd = None
+        if app == "codex-desktop":
+            # GUI process cwd is meaningless ($HOME): poll the socket
+            # for the one stopped user thread instead. The probe can
+            # take seconds per RPC, so it runs on a worker thread and
+            # the result is consumed on a later poll tick (M22).
+            _thr = ctx.gui_probe["thread"]
+            if _thr is not None and _thr.is_alive():
+                continue
+            _box = ctx.gui_probe["box"]
+            if _box is None or _box.get("pid") != pid \
+                    or _box.get("starttime") != agent.get("starttime"):
+                _box = {}
+                ctx.gui_probe["box"] = _box
+                _thr = threading.Thread(
+                    target=_gui_probe_worker,
+                    args=(ctx.ca, ctx.sessions_dir, ctx.state_dir,
+                                pid, agent.get("starttime"), _box),
+                    daemon=True)
+                ctx.gui_probe["thread"] = _thr
+                _thr.start()
+                continue
+            ctx.gui_probe["thread"] = None
+            ctx.gui_probe["box"] = None
+            thread_id = _box.get("thread_id")
+            thread_cwd = _box.get("thread_cwd")
+            resets = _box.get("resets")
+            if thread_id is None:
+                continue
+        else:
+            if not agent["cwd"]:
+                continue
+            epoch = proc_start_epoch(agent.get("starttime"))
+            resets = ctx.ca.find_codex_reset(
+                ctx.sessions_dir, agent["cwd"],
+                min_mtime=(epoch - 5) if epoch else None)
+        _noreset = ctx.ca is not None and \
+            isinstance(resets, str) and \
+            resets.startswith(getattr(ctx.ca, "USAGE_NORESET", "\0"))
+        if resets is None or (isinstance(resets, str) and not _noreset):
+            continue
+        if _noreset and resets in ctx.seen_resets.get(skey, ()):
+            continue  # this stop episode already attempted (H-1)
+        if _noreset and any(
+                isinstance(s, str) and s.startswith("__noreset_lock__:")
+                and s.rsplit(":", 1)[-1].isdigit()
+                and now - int(s.rsplit(":", 1)[-1]) < 3600
+                for s in ctx.seen_resets.get(skey, ())):
+            continue  # NORESET send lockout: a new stop mtime must not loop (#1)
+        if isinstance(resets, (int, float)) and not \
+                isinstance(resets, bool) and any(
+                    isinstance(s, (int, float))
+                    and abs(resets - s) <= 180
+                    for s in ctx.seen_resets.get(skey, ())):
+            continue
+        # ctx.seen_resets marked at send attempt (persisted via save below)
+        lo, hi = app_delays(cfg, app, ctx.min_delay, ctx.max_delay)
+        if _noreset:
+            # Stopped by the limit, no usable resets_at: fresh delay
+            # from now; KEEP the sentinel string as the episode key
+            # so _fire_due marks the attempt seen and poll dedupes.
+            fire = now + random.randint(lo, hi)
+        else:
+            fire = resets + random.randint(lo, hi)
+            if fire < now - 30:
+                # Armed late (reset+delay already passed) but the
+                # session file still shows capped: fresh delay.
+                fire = now + random.randint(lo, hi)
+        ctx.schedules[pid] = {"fire": fire, "agent": agent, "warned": False,
+                          "resets": resets, "thread_id": thread_id,
+                          "thread_cwd": thread_cwd}
+        tray_log(ctx.state_dir,
+                 f"unwrapped pid {pid} scheduled at "
+                 f"{datetime.datetime.fromtimestamp(fire):%H:%M:%S}")
+        notify("continue-agent",
+               f"Unwrapped {agent['comm']} (pid {pid}) will get "
+               f"'{read_message(ctx.state_dir, app)}' "
+               f"at {datetime.datetime.fromtimestamp(fire):%H:%M}")
+    save_tray_state(ctx.state_dir, ctx.seen_resets, ctx.schedules)
+
+
+def _sock_deliver_worker(ca, box, cwd, text, resets, thread_id,
+                         cancel_check=None):
+    try:
+        box["v"] = ca.codex_socket_deliver_default(
+            cwd, text, resets, thread_id=thread_id,
+            cancel_check=cancel_check)
+    except Exception as e:
+        box["v"] = ("unknown", repr(e))
+
+
+def _fire_due(ctx, state, now):
+    # one-shot resume checks from earlier sends; never resend
+    for pid, (resets_a, deadline) in list(ctx.awaiting.items()):
+        if now < deadline:
+            continue
+        ctx.awaiting.pop(pid, None)
+        if ctx.ca is None:
+            continue
+        agent = next((a for a in unwrapped_agents(state)
+                      if a["pid"] == pid), None)
+        if agent is None:
+            continue
+        _cur = ctx.ca.find_codex_reset(ctx.sessions_dir, agent["cwd"])
+        if _cur is not None and (not isinstance(_cur, (int, float))
+                                 or abs(_cur - resets_a) <= 180):
+            tray_log(ctx.state_dir,
+                     f"pid {pid}: sent but still stopped by 5h limit "
+                     f"— not retrying; manual check needed")
+            notify("continue-agent",
+                   f"Session pid {pid} still stopped after 'continue' "
+                   f"— not retrying automatically")
+    focused_ok_cfg = bool(state.get("focused_typing"))
+    _live_agents = {a["pid"]: a for a in unwrapped_agents(state)}
+    for pid, sched in list(ctx.schedules.items()):
+        fire, agent = sched["fire"], sched["agent"]
+        if not state["enabled"] or not state["apps"].get(
+                agent.get("app"), {}).get("enabled", True):
+            _why = "globally disabled" if not state["enabled"] \
+                else "app disabled"
+            tray_log(ctx.state_dir,
+                     f"pid {pid}: schedule dropped ({_why})")
+            _ev = sched.get("cancel_event")  # stop in-flight send (#7)
+            if _ev is not None:
+                _ev.set()
+            ctx.schedules.pop(pid, None)
+            continue
+        if now < fire:
+            continue
+        resets = sched.get("resets")
+        skey = f"{pid}:{(agent or {}).get('starttime') or 0}"
+        # Stale-target recheck immediately before delivery: the
+        # agent may have exited/been disarmed since the last 5s
+        # prune, and a reused pts must never receive the text.
+        _live = _live_agents.get(pid)
+        _exp = explicit_target_armed(
+            state.get("targets") or {},
+            unwrapped_key(pid, (agent or {}).get("starttime")),
+            f"unwrapped:{pid}")
+        _armed_now = _exp if _exp is not None else identity_armed(
+            ctx.state_dir, agent.get("app"), agent.get("cwd"))
+        if _live is None or not _armed_now \
+                or _live.get("starttime") != agent.get("starttime") \
+                or _live.get("cwd") != agent.get("cwd") \
+                or _live.get("tty") != agent.get("tty"):
+            tray_log(ctx.state_dir,
+                     f"pid {pid}: skipped send, target gone/disarmed/"
+                     f"reused at fire time")
+            if isinstance(resets, (int, float)):
+                ctx.seen_resets.setdefault(skey, set()).add(resets)
+            _ev = sched.get("cancel_event")
+            if _ev is not None:
+                _ev.set()
+            ctx.schedules.pop(pid, None)
+            continue
+        agent = _live
+        # Re-verify: still stopped by the 5h limit at this reset?
+        # Skipped while a socket worker is in flight (M21): after a
+        # successful turn/start the session resumes, so reverify
+        # would misreport the send as 'skipped' and lose the result.
+        if agent.get("app") in CODEX_KINDS \
+                and not sched.get("socket_thread"):
+            if ctx.ca is None:
+                tray_log(ctx.state_dir, f"pid {pid}: skipped (verifier unavailable)")
+                if resets is not None:
+                    ctx.seen_resets.setdefault(skey, set()).add(resets)
+                ctx.schedules.pop(pid, None)
+                continue
+            _cwd = sched.get("thread_cwd") or agent.get("cwd")
+            if agent.get("app") == "codex":
+                _epoch = proc_start_epoch(agent.get("starttime"))
+                cur = ctx.ca.find_codex_reset(
+                    ctx.sessions_dir, _cwd,
+                    min_mtime=(_epoch - 5) if _epoch else None)
+            else:
+                cur = ctx.ca.find_codex_reset(ctx.sessions_dir, _cwd)
+            _still = cur is not None and not (
+                isinstance(cur, (int, float))
+                and isinstance(resets, (int, float))
+                and abs(cur - resets) > 180)
+            if not _still:
+                tray_log(ctx.state_dir,
+                         f"pid {pid}: skipped send, no longer capped "
+                         f"by 5h limit (resumed or window rolled)")
+                if resets is not None:
+                    ctx.seen_resets.setdefault(skey, set()).add(resets)
+                ctx.schedules.pop(pid, None)
+                continue
+        # Mark attempted BEFORE any delivery (crash-safe: no resend).
+        if not sched.get("attempted"):
+            sched["attempted"] = True
+            if resets is not None:
+                ctx.seen_resets.setdefault(skey, set()).add(resets)
+            if isinstance(resets, str):
+                # NORESET lockout anchor: poll refuses new NORESET
+                # schedules for 1h after an attempt, even when the
+                # stop file's mtime (episode key) changes (#1).
+                ctx.seen_resets.setdefault(skey, set()).add(
+                    f"__noreset_lock__:{int(now)}")
+            save_tray_state(ctx.state_dir, ctx.seen_resets, ctx.schedules)
+        msg = read_message(ctx.state_dir, agent.get("app"))
+        method = None
+        status = None
+        if agent.get("app") in CODEX_KINDS:
+            thread = sched.get("socket_thread")
+            if thread is None:
+                box = {}
+                sched["socket_box"] = box
+                _ev = threading.Event()
+                sched["cancel_event"] = _ev
+                thread = threading.Thread(
+                    target=_sock_deliver_worker,
+                    args=(ctx.ca, box, sched.get("thread_cwd") or agent.get("cwd"),
+                          msg, resets, sched.get("thread_id"), _ev.is_set),
+                    daemon=True)
+                sched["socket_thread"] = thread
+                thread.start()
+                continue
+            if thread.is_alive():
+                continue
+            status, _detail = sched["socket_box"].get(
+                "v", ("unknown", "worker lost"))
+            sched.pop("socket_thread", None)
+            sched.pop("socket_box", None)
+            if status == "sent":
+                method = "codex-socket"
+            elif status in ("limited", "retry"):
+                # 'retry': transient RPC failure, nothing sent.
+                # Same bounded socket retry as 'limited'; NEVER
+                # fall through to typing on either status.
+                _ra = None
+                if isinstance(_detail, dict):
+                    _prim = (_detail.get("rateLimits") or {}).get("primary") or {}
+                    _ra = _prim.get("resetsAt") or _prim.get("resets_at")
+                if isinstance(_ra, (int, float)) and _ra > now + 3600:
+                    # Reset far future: 60s polling would burn the 1h
+                    # retry window and abandon the episode (#2). Keep
+                    # sched["resets"] as the immutable episode key
+                    # (fire-time reverify compares the rollout epoch);
+                    # _ra drives only the fire time.
+                    _lo, _hi = app_delays(
+                        read_config(ctx.state_dir), agent.get("app"),
+                        getattr(ctx, "min_delay", 180),
+                        getattr(ctx, "max_delay", 600))
+                    sched["fire"] = _ra + random.randint(_lo, _hi)
+                    sched.pop("retry_until", None)
+                    sched.pop("attempted", None)
+                    tray_log(ctx.state_dir,
+                             f"pid {pid}: still limited until "
+                             f"{datetime.datetime.fromtimestamp(_ra):%H:%M}; "
+                             f"rescheduled for reset+delay")
+                    continue
+                _until = sched.get("retry_until")
+                if _until is None:
+                    # Bounded from FIRST attempt, not resets_at: armed
+                    # late (resets long past) must still get retries.
+                    _base = max(now, resets) \
+                        if isinstance(resets, (int, float)) else now
+                    if isinstance(_ra, (int, float)):
+                        _base = max(_base, _ra)
+                    _until = _base + 3600
+                    sched["retry_until"] = _until
+                if now + 60 <= _until:
+                    sched["fire"] = now + 60
+                    sched.pop("attempted", None)
+                    sched.pop("warned_at", None)  # re-warn next cycle
+                    tray_log(ctx.state_dir,
+                             f"pid {pid}: still limited, socket retry "
+                             f"in 60s (bounded)")
+                    continue
+                tray_log(ctx.state_dir,
+                         f"pid {pid}: still limited after retry window; "
+                         f"giving up (no infinite sends)")
+                notify("continue-agent",
+                       f"Codex pid {pid} still limited; gave up after "
+                       f"bounded socket retries")
+                ctx.schedules.pop(pid, None)
+                continue
+            elif status in ("active", "ambiguous", "unknown"):
+                tray_log(ctx.state_dir,
+                         f"pid {pid}: socket outcome {status} "
+                         f"({_detail}); not typing")
+                notify("continue-agent",
+                       f"Codex pid {pid}: socket outcome {status}; "
+                       f"not sent automatically")
+                ctx.schedules.pop(pid, None)
+                continue
+            # not_sent_safe: fall through to exact tiocsti below
+        if method is None:
+            try:
+                method = deliver_exact(
+                    agent["tty"], msg, app=None,  # socket already tried
+                    cwd=agent.get("cwd"), resets=resets)
+            except Exception as e:
+                # C1: a delivery crash must not leave the schedule
+                # due (infinite retry every tick + starves later
+                # schedules + blocks tray auto-restart).
+                tray_log(ctx.state_dir,
+                         f"pid {pid}: delivery error {e!r}; "
+                         f"dropping schedule")
+                ctx.schedules.pop(pid, None)
+                continue
+        if method is None and focused_ok_cfg and agent.get("tty"):
+            # Terminal agent: AT-SPI app pid is the terminal emulator,
+            # never the agent pid, so the focus gate can never pass.
+            # Don't spam 3 focus notices for a check that cannot pass.
+            tray_log(ctx.state_dir,
+                     f"pid {pid}: focused fallback unsupported for "
+                     f"terminal agents (exact delivery only)")
+        elif method is None and focused_ok_cfg:
+            # Automatic focused fallback, gated on AT-SPI focus
+            # verification of THIS window (never type blind). Not
+            # focused -> warn + defer up to 3x30s, then give up.
+            if _window_focused(pid) is True:
+                method = deliver_focused(msg, focus_pid=pid)
+            else:
+                defers = sched.get("focus_defers", 0)
+                if defers < 3:
+                    when = datetime.datetime.fromtimestamp(now + 30)
+                    notify("continue-agent",
+                           f"Focus the {agent['comm']} window now — "
+                           f"'{msg}' will be typed there at {when:%H:%M}")
+                    tray_log(ctx.state_dir,
+                             f"pid {pid}: exact delivery unavailable, "
+                             f"window not focused; deferring")
+                    sched["focus_defers"] = defers + 1
+                    sched["fire"] = now + 30
+                    sched.pop("attempted", None)
+                    continue
+                tray_log(ctx.state_dir,
+                         f"pid {pid}: window never focused; "
+                         f"focused fallback aborted")
+        if method:
+            if agent.get("app") in CODEX_KINDS \
+                    and isinstance(resets, (int, float)):
+                ctx.awaiting[pid] = (resets, now + 180)
+            tray_log(ctx.state_dir, f"pid {pid}: sent {msg!r} via {method}")
+            notify("continue-agent",
+                   f"'{msg}' sent to {agent['comm']} pid {pid} ({method})")
+        else:
+            tray_log(ctx.state_dir,
+                     f"pid {pid}: FAILED to deliver "
+                     f"(socket={_SOCKET_LAST_ERROR[0]} "
+                     f"tiocsti={_TIOCSTI_LAST_ERROR[0]} "
+                     f"uinput={_UINPUT_LAST_ERROR[0]})")
+            notify("continue-agent",
+                   f"Could not type '{msg}' into {agent['comm']} "
+                   f"pid {pid} — launch it via continue-agent instead")
+        ctx.schedules.pop(pid, None)
+    save_tray_state(ctx.state_dir, ctx.seen_resets, ctx.schedules)
+
+
 def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
             argv_rest=()):
     import gi
@@ -1130,11 +1687,18 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
     pidfile = os.path.join(state_dir, "tray.pid")
     os.makedirs(state_dir, exist_ok=True)
     pidfile_fd = os.open(pidfile, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(pidfile_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("continue-tray already running", file=sys.stderr)
-        sys.exit(0)
+    # Retry briefly: _tray_running probes may hold the lock for a
+    # microsecond; a tray exiting 0 here would not be restarted by
+    # Restart=on-failure.
+    for _attempt in range(10):
+        try:
+            fcntl.flock(pidfile_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if _attempt == 9:
+                print("continue-tray already running", file=sys.stderr)
+                sys.exit(0)
+            time.sleep(0.2)
     os.ftruncate(pidfile_fd, 0)
     os.write(pidfile_fd, str(os.getpid()).encode())
 
@@ -1187,6 +1751,8 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
         except TypeError:
             pass
     for _s in _saved.get("schedules", []):
+        if not isinstance(_s, dict):
+            continue  # corrupt entry must not crash startup (restart loop)
         if _s.get("attempted"):
             continue  # already attempted before restart: never resend
         try:
@@ -1196,6 +1762,7 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                 "thread_id": _s.get("thread_id"),
                 "thread_cwd": _s.get("thread_cwd"),
                 "focus_defers": _s.get("focus_defers", 0),
+                "retry_until": _s.get("retry_until"),
                 "warned_at": _s.get("warned_at")}
         except (KeyError, TypeError, ValueError):
             continue
@@ -1207,6 +1774,7 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
     _req0 = load_send_request(state_dir)
     last_nonce = [(_req0 or read_send_result(state_dir) or {}).get("nonce")]
     pending_test = [None]            # {"pid", "nonce", "at"}
+    send_test_thread = [None]        # in-flight send-test worker (#9)
     last_poll = [0.0]
     last_sig = [None]
 
@@ -1218,10 +1786,10 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
         refresh()
 
     def on_quit(*_):
-        try:
-            os.unlink(pidfile)
-        except OSError:
-            pass
+        # Do NOT unlink pidfile: a successor tray retrying the flock
+        # could lock the unlinked inode while _tray_running (path
+        # based) sees no lock (#11). Stale content is harmless: the
+        # flock, released on process exit, is the real singleton.
         try:
             os.close(pidfile_fd)
         except OSError:
@@ -1244,8 +1812,8 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                 write_message(state_dir, entry.get_text())
                 tray_log(state_dir,
                          f"message changed to {read_message(state_dir)!r}")
-            except ValueError:
-                notify("continue-agent", "Message must not be empty")
+            except ValueError as e:
+                notify("continue-agent", str(e))
         dialog.destroy()
         refresh()
 
@@ -1343,10 +1911,10 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
             syncing["on"] = False
         for agent in vis_unwrapped:
             key = unwrapped_key(agent["pid"], agent.get("starttime"))
-            armed = target_armed(targets, key,
-                                 f"unwrapped:{agent['pid']}", False) \
-                or identity_armed(state_dir, agent.get("app"),
-                                  agent.get("cwd"))
+            _exp = explicit_target_armed(
+                targets, key, f"unwrapped:{agent['pid']}")
+            armed = _exp if _exp is not None else identity_armed(
+                state_dir, agent.get("app"), agent.get("cwd"))
             loc = agent["tty"] or "desktop window"
             _app = agent.get("app")
             note = ("socket delivery" if _app in CODEX_KINDS
@@ -1391,284 +1959,22 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
         windows_menu.show_all()
 
     _cwd_multi_warned = {}
-
-    def _seen_key(agent):
-        return f"{agent['pid']}:{agent.get('starttime') or 0}"
+    _gui_probe = {"thread": None, "box": None}  # Codex-GUI socket probe
 
     def poll_unwrapped(state, agents, now):
-        """Arm-time scheduling for unwrapped agents via session files/socket."""
-        if ca is None or now - last_poll[0] < 5:
-            return
-        last_poll[0] = now
-        targets = state["targets"]
-
-        def _armed(agent):
-            return target_armed(
-                targets,
-                unwrapped_key(agent["pid"], agent.get("starttime")),
-                f"unwrapped:{agent['pid']}", False) \
-                or identity_armed(state_dir, agent.get("app"),
-                                  agent.get("cwd"))
-
-        live = {a["pid"]: a for a in agents}
-        for pid in list(schedules):
-            agent = live.get(pid)
-            sched_agent = schedules[pid].get("agent") or {}
-            if agent is None or not _armed(agent) \
-                    or agent.get("starttime") != sched_agent.get("starttime") \
-                    or agent.get("cwd") != sched_agent.get("cwd") \
-                    or agent.get("tty") != sched_agent.get("tty"):
-                schedules.pop(pid, None)  # gone, disarmed, or pid reused
-        if not state["enabled"]:
-            save_tray_state(state_dir, seen_resets, schedules)
-            return
-        cfg = read_config(state_dir)
-        # Refuse to schedule when several Codex windows share one cwd:
-        # session matching is by cwd, so any of them could fire.
-        cwd_counts = {}
-        for a in agents:
-            if a.get("app") in CODEX_KINDS:
-                cwd_counts[a.get("cwd")] = cwd_counts.get(a.get("cwd"), 0) + 1
-        multi_cwds = {c for c, n in cwd_counts.items() if n > 1}
-        for c in multi_cwds:
-            if not _cwd_multi_warned.get(c):
-                _cwd_multi_warned[c] = True
-                tray_log(state_dir,
-                         f"multiple Codex windows in {c}: not scheduling "
-                         f"(ambiguous cwd matching)")
-        for c in list(_cwd_multi_warned):
-            if c not in multi_cwds:
-                _cwd_multi_warned.pop(c, None)
-        for agent in agents:
-            pid = agent["pid"]
-            if not _armed(agent) or pid in schedules:
-                continue
-            if not state["apps"].get(agent.get("app"), {}).get("enabled", True):
-                continue  # app disabled in Apps menu/config
-            app = agent.get("app")
-            if app not in CODEX_KINDS:
-                continue  # only Codex exposes exact resets; wrap others
-            if agent.get("cwd") in multi_cwds:
-                continue
-            skey = _seen_key(agent)
-            thread_id = None
-            thread_cwd = None
-            if app == "codex-desktop":
-                # GUI process cwd is meaningless ($HOME): poll the socket
-                # for the one stopped user thread instead.
-                try:
-                    client = ca.CodexSocket()
-                    try:
-                        cands, _act, th = ca._stopped_candidates(
-                            client.call, None, originators=GUI_ORIGINATORS)
-                        if len(cands) != 1:
-                            continue
-                        thread_id = cands[0]
-                        thread_cwd = th.get("cwd")
-                        limits = client.call("account/rateLimits/read", None) or {}
-                        prim = (limits.get("rateLimits") or {}).get("primary") or {}
-                        resets = prim.get("resetsAt") or \
-                            ca.find_codex_reset(sessions_dir, th.get("cwd"))
-                    finally:
-                        client.close()
-                except Exception as e:
-                    tray_log(state_dir, f"codex-gui poll failed: {e!r}")
-                    continue
-            else:
-                if not agent["cwd"]:
-                    continue
-                epoch = proc_start_epoch(agent.get("starttime"))
-                resets = ca.find_codex_reset(
-                    sessions_dir, agent["cwd"],
-                    min_mtime=(epoch - 5) if epoch else None)
-            if not resets or any(abs(resets - s) <= 180
-                                 for s in seen_resets.get(skey, ())):
-                continue
-            # seen_resets marked at send attempt (persisted via save below)
-            lo, hi = app_delays(cfg, app, min_delay, max_delay)
-            fire = resets + random.randint(lo, hi)
-            if fire < now - 30:
-                continue
-            schedules[pid] = {"fire": fire, "agent": agent, "warned": False,
-                              "resets": resets, "thread_id": thread_id,
-                              "thread_cwd": thread_cwd}
-            tray_log(state_dir,
-                     f"unwrapped pid {pid} scheduled at "
-                     f"{datetime.datetime.fromtimestamp(fire):%H:%M:%S}")
-            notify("continue-agent",
-                   f"Unwrapped {agent['comm']} (pid {pid}) will get "
-                   f"'{read_message(state_dir, app)}' "
-                   f"at {datetime.datetime.fromtimestamp(fire):%H:%M}")
-        save_tray_state(state_dir, seen_resets, schedules)
-
-    def _sock_worker(box, cwd, text, resets, thread_id):
-        try:
-            box["v"] = ca.codex_socket_deliver_default(
-                cwd, text, resets, thread_id=thread_id)
-        except Exception as e:
-            box["v"] = ("unknown", repr(e))
+        _poll_unwrapped(types.SimpleNamespace(
+            ca=ca, schedules=schedules, seen_resets=seen_resets,
+            last_poll=last_poll, state_dir=state_dir,
+            sessions_dir=sessions_dir, min_delay=min_delay,
+            max_delay=max_delay, cwd_multi_warned=_cwd_multi_warned,
+            gui_probe=_gui_probe), state, agents, now)
 
     def fire_due(state, now):
-        # one-shot resume checks from earlier sends; never resend
-        for pid, (resets_a, deadline) in list(awaiting.items()):
-            if now < deadline:
-                continue
-            awaiting.pop(pid, None)
-            if ca is None:
-                continue
-            agent = next((a for a in unwrapped_agents(state)
-                          if a["pid"] == pid), None)
-            if agent is None:
-                continue
-            _cur = ca.find_codex_reset(sessions_dir, agent["cwd"])
-            if _cur is not None and abs(_cur - resets_a) <= 180:
-                tray_log(state_dir,
-                         f"pid {pid}: sent but still stopped by 5h limit "
-                         f"— not retrying; manual check needed")
-                notify("continue-agent",
-                       f"Session pid {pid} still stopped after 'continue' "
-                       f"— not retrying automatically")
-        focused_ok_cfg = bool(state.get("focused_typing"))
-        for pid, sched in list(schedules.items()):
-            fire, agent = sched["fire"], sched["agent"]
-            if not state["enabled"]:
-                tray_log(state_dir, f"pid {pid}: schedule dropped (globally disabled)")
-                schedules.pop(pid, None)
-                continue
-            if not state["apps"].get(agent.get("app"), {}).get("enabled", True):
-                tray_log(state_dir, f"pid {pid}: schedule dropped (app disabled)")
-                schedules.pop(pid, None)
-                continue
-            if now < fire:
-                continue
-            resets = sched.get("resets")
-            skey = f"{pid}:{(agent or {}).get('starttime') or 0}"
-            # Re-verify: still stopped by the 5h limit at this reset?
-            if agent.get("app") in CODEX_KINDS:
-                if ca is None:
-                    tray_log(state_dir, f"pid {pid}: skipped (verifier unavailable)")
-                    if resets:
-                        seen_resets.setdefault(skey, set()).add(resets)
-                    schedules.pop(pid, None)
-                    continue
-                _cwd = sched.get("thread_cwd") or agent.get("cwd")
-                if agent.get("app") == "codex":
-                    _epoch = proc_start_epoch(agent.get("starttime"))
-                    cur = ca.find_codex_reset(
-                        sessions_dir, _cwd,
-                        min_mtime=(_epoch - 5) if _epoch else None)
-                else:
-                    cur = ca.find_codex_reset(sessions_dir, _cwd)
-                if cur is None or resets is None or abs(cur - resets) > 180:
-                    tray_log(state_dir,
-                             f"pid {pid}: skipped send, no longer capped "
-                             f"by 5h limit (resumed or window rolled)")
-                    if resets:
-                        seen_resets.setdefault(skey, set()).add(resets)
-                    schedules.pop(pid, None)
-                    continue
-            # Mark attempted BEFORE any delivery (crash-safe: no resend).
-            if not sched.get("attempted"):
-                sched["attempted"] = True
-                if resets:
-                    seen_resets.setdefault(skey, set()).add(resets)
-                save_tray_state(state_dir, seen_resets, schedules)
-            msg = read_message(state_dir, agent.get("app"))
-            method = None
-            status = None
-            if agent.get("app") in CODEX_KINDS:
-                thread = sched.get("socket_thread")
-                if thread is None:
-                    box = {}
-                    sched["socket_box"] = box
-                    thread = threading.Thread(
-                        target=_sock_worker,
-                        args=(box, sched.get("thread_cwd") or agent.get("cwd"),
-                              msg, resets, sched.get("thread_id")),
-                        daemon=True)
-                    sched["socket_thread"] = thread
-                    thread.start()
-                    continue
-                if thread.is_alive():
-                    continue
-                status, _detail = sched["socket_box"].get(
-                    "v", ("unknown", "worker lost"))
-                sched.pop("socket_thread", None)
-                sched.pop("socket_box", None)
-                if status == "sent":
-                    method = "codex-socket"
-                elif status == "limited":
-                    if resets and now + 60 <= resets + 3600:
-                        sched["fire"] = now + 60
-                        sched.pop("attempted", None)
-                        sched.pop("warned_at", None)  # re-warn next cycle
-                        tray_log(state_dir,
-                                 f"pid {pid}: still limited, socket retry "
-                                 f"in 60s (bounded)")
-                        continue
-                    tray_log(state_dir,
-                             f"pid {pid}: still limited after retry window; "
-                             f"giving up (no infinite sends)")
-                    notify("continue-agent",
-                           f"Codex pid {pid} still limited; gave up after "
-                           f"bounded socket retries")
-                    schedules.pop(pid, None)
-                    continue
-                elif status in ("active", "ambiguous", "unknown"):
-                    tray_log(state_dir,
-                             f"pid {pid}: socket outcome {status} "
-                             f"({_detail}); not typing")
-                    notify("continue-agent",
-                           f"Codex pid {pid}: socket outcome {status}; "
-                           f"not sent automatically")
-                    schedules.pop(pid, None)
-                    continue
-                # not_sent_safe: fall through to exact tiocsti below
-            if method is None:
-                method = deliver_exact(
-                    agent["tty"], msg, app=None,  # socket already tried
-                    cwd=agent.get("cwd"), resets=resets,
-                    allow_focused=False)
-            if method is None and focused_ok_cfg:
-                # Automatic focused fallback, gated on AT-SPI focus
-                # verification of THIS window (never type blind). Not
-                # focused -> warn + defer up to 3x30s, then give up.
-                if _window_focused(pid) is True:
-                    method = deliver_focused(msg)
-                else:
-                    defers = sched.get("focus_defers", 0)
-                    if defers < 3:
-                        when = datetime.datetime.fromtimestamp(now + 30)
-                        notify("continue-agent",
-                               f"Focus the {agent['comm']} window now — "
-                               f"'{msg}' will be typed there at {when:%H:%M}")
-                        tray_log(state_dir,
-                                 f"pid {pid}: exact delivery unavailable, "
-                                 f"window not focused; deferring")
-                        sched["focus_defers"] = defers + 1
-                        sched["fire"] = now + 30
-                        sched.pop("attempted", None)
-                        continue
-                    tray_log(state_dir,
-                             f"pid {pid}: window never focused; "
-                             f"focused fallback aborted")
-            if method:
-                if agent.get("app") in CODEX_KINDS and resets:
-                    awaiting[pid] = (resets, now + 180)
-                tray_log(state_dir, f"pid {pid}: sent {msg!r} via {method}")
-                notify("continue-agent",
-                       f"'{msg}' sent to {agent['comm']} pid {pid} ({method})")
-            else:
-                tray_log(state_dir,
-                         f"pid {pid}: FAILED to deliver "
-                         f"(socket={_SOCKET_LAST_ERROR[0]} "
-                         f"tiocsti={_TIOCSTI_LAST_ERROR[0]} "
-                         f"uinput={_UINPUT_LAST_ERROR[0]})")
-                notify("continue-agent",
-                       f"Could not type '{msg}' into {agent['comm']} "
-                       f"pid {pid} — launch it via continue-agent instead")
-            schedules.pop(pid, None)
-        save_tray_state(state_dir, seen_resets, schedules)
+        _fire_due(types.SimpleNamespace(
+            ca=ca, schedules=schedules, seen_resets=seen_resets,
+            awaiting=awaiting, state_dir=state_dir,
+            sessions_dir=sessions_dir, min_delay=min_delay,
+            max_delay=max_delay), state, now)
 
     def check_script_update():
         """Auto-restart (exec) when repo files change on disk.
@@ -1689,7 +1995,9 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
             watch_cand[0], watch_cand[1] = sig, 1
         if watch_cand[1] >= 10:
             # Never exec a broken update, and never restart mid-send.
-            if pending_test[0] or any(
+            if pending_test[0] or (
+                    send_test_thread[0] is not None
+                    and send_test_thread[0].is_alive()) or any(
                     s.get("socket_thread") is not None
                     or s["fire"] - time.time() < 60
                     for s in schedules.values()):
@@ -1727,7 +2035,9 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
         """
         req = load_send_request(state_dir)
         if req and req.get("nonce") != last_nonce[0] \
-                and pending_test[0] is None:
+                and pending_test[0] is None \
+                and not (send_test_thread[0] is not None
+                         and send_test_thread[0].is_alive()):
             last_nonce[0] = req["nonce"]  # claim first: exactly-once
             ts = req.get("ts") or 0
             if now - ts > 20:
@@ -1742,7 +2052,8 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                         if a["pid"] == req.get("pid")), None)
             delay = 0 if (_ag and _ag.get("app") in CODEX_KINDS) else 10
             pending_test[0] = {"pid": req.get("pid"), "nonce": req["nonce"],
-                               "at": now + delay, "focused_ok": True}
+                               "at": now + delay, "focused_ok": True,
+                               "starttime": req.get("starttime") or ""}
             if delay:
                 notify("continue-agent",
                        f"Test message for pid {req.get('pid')} in 10s — "
@@ -1750,23 +2061,41 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
         if pending_test[0] and now >= pending_test[0]["at"]:
             req = pending_test[0]
             pending_test[0] = None
-            result = execute_send_test(state_dir, int(req["pid"]),
-                                       sessions_dir=sessions_dir,
-                                       focused_ok=req.get("focused_ok", False))
-            result["nonce"] = req["nonce"]
-            try:
-                write_send_result(state_dir, result)
-            except OSError as e:
-                tray_log(state_dir, f"send-test result write failed: {e}")
-            tray_log(state_dir, f"send-test via tray pid {req['pid']}: "
-                                f"{result.get('message')!r} via {result.get('method')}")
-            if result.get("method") in SENT_LIKE:
-                notify("continue-agent",
-                       f"Test message sent to pid {req['pid']} ({result['method']})")
-            else:
-                notify("continue-agent",
-                       f"Test message to pid {req['pid']} FAILED "
-                       f"({result.get('error') or result.get('method') or 'no delivery method'})")
+
+            def _run_send_test(_req=req):
+                # Off the GTK thread: socket/focus calls can take
+                # seconds and must not freeze the menu (M22 send-test).
+                try:
+                    result = execute_send_test(
+                        state_dir, int(_req["pid"]),
+                        sessions_dir=sessions_dir,
+                        focused_ok=_req.get("focused_ok", False),
+                        expect_starttime=_req.get("starttime") or "")
+                except Exception as e:
+                    # Never leave the CLI waiting out its 25s timeout.
+                    result = {"pid": _req.get("pid"), "method": None,
+                              "error": f"send-test exception: {e!r}"}
+                result["nonce"] = _req["nonce"]
+                try:
+                    write_send_result(state_dir, result)
+                except OSError as e:
+                    tray_log(state_dir,
+                             f"send-test result write failed: {e}")
+                tray_log(state_dir,
+                         f"send-test via tray pid {_req['pid']}: "
+                         f"{result.get('message')!r} via {result.get('method')}")
+                if result.get("method") in SENT_LIKE:
+                    notify("continue-agent",
+                           f"Test message sent to pid {_req['pid']} "
+                           f"({result['method']})")
+                else:
+                    notify("continue-agent",
+                           f"Test message to pid {_req['pid']} FAILED "
+                           f"({result.get('error') or result.get('method') or 'no delivery method'})")
+
+            _t = threading.Thread(target=_run_send_test, daemon=True)
+            send_test_thread[0] = _t
+            _t.start()
 
     def refresh():
         # GLib drops a timeout whose callback raises: never let it die.
@@ -1792,12 +2121,22 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                 step()
             except Exception as e:
                 tray_log(state_dir, f"refresh step error (continuing): {e!r}")
-        # signature: rebuild Windows submenu only when membership/arming changes
+        # signature: rebuild Windows submenu when membership/arming or
+        # visibility inputs change (app enables filter the list: a
+        # stale menu lingered after app toggles)
         sig = (
-            tuple(sorted((i.get("pid"), i.get("pending_fire"))
+            tuple(sorted((i.get("pid"), i.get("pending_fire"),
+                          i.get("app"), i.get("enabled"))
                          for i in state["instances"])),
-            tuple(sorted((a["pid"], a["tty"]) for a in agents)),
+            tuple(sorted((a["pid"], a["tty"], a.get("app"),
+                          a.get("starttime"), a.get("cwd")) for a in agents)),
             tuple(sorted(state["targets"].items())),
+            tuple(sorted((app, bool(v.get("enabled", True)))
+                         for app, v in state["apps"].items())),
+            bool(state["enabled"]),
+            tuple(read_config(state_dir).get("auto_arm") or [])
+            if isinstance(read_config(state_dir).get("auto_arm"), list)
+            else (),
         )
         if sig != last_sig[0]:
             last_sig[0] = sig
@@ -1870,8 +2209,13 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
     Gtk.main()
 
 
-def execute_send_test(state_dir, pid, sessions_dir=None, focused_ok=False):
-    """Deliver the configured message to one agent window now (result dict)."""
+def execute_send_test(state_dir, pid, sessions_dir=None, focused_ok=False,
+                      expect_starttime=""):
+    """Deliver the configured message to one agent window now (result dict).
+
+    expect_starttime (from the send request, captured at request time)
+    guards pid reuse during the tray's 10s focused-warning delay.
+    """
     state = load_state(state_dir)
     agents = {a["pid"]: a for a in unwrapped_agents(state)}
     # also allow wrapped instances' child pids (deliver via their tty anyway)
@@ -1883,6 +2227,10 @@ def execute_send_test(state_dir, pid, sessions_dir=None, focused_ok=False):
                          "comm": inst.get("cmd") or "agent",
                          "app": classify_app("", inst.get("cmd") or "", True)}
                 break
+    if agent is not None and expect_starttime:
+        _cur_st = str(agent.get("starttime") or _raw_starttime(pid) or "")
+        if _cur_st and _cur_st != str(expect_starttime):
+            agent = None  # pid reused since the request: never deliver
     msg = read_message(state_dir, agent.get("app") if agent else None)
     if agent is None:
         return {"pid": pid, "message": msg, "method": None,
@@ -1912,6 +2260,8 @@ def execute_send_test(state_dir, pid, sessions_dir=None, focused_ok=False):
         resets = ca.find_codex_reset(
             sessions_dir or os.path.expanduser("~/.codex/sessions"),
             eff_cwd)
+        if not isinstance(resets, (int, float)) or isinstance(resets, bool):
+            resets = None  # USAGE_NORESET sentinel: no epoch to report
     method = deliver_exact(
         agent["tty"], msg, app=agent.get("app"), cwd=eff_cwd,
         resets=resets, allow_early=True, thread_id=thread_id,
@@ -1919,7 +2269,7 @@ def execute_send_test(state_dir, pid, sessions_dir=None, focused_ok=False):
     focused_skip = None
     if method is None and focused_ok and read_focused_typing(state_dir):
         if _window_focused(pid) is True:
-            method = deliver_focused(msg)
+            method = deliver_focused(msg, focus_pid=pid)
         else:
             focused_skip = "target window not focused"
     elif method is None and focused_ok \
@@ -1940,11 +2290,23 @@ def execute_send_test(state_dir, pid, sessions_dir=None, focused_ok=False):
 
 
 def _tray_running(state_dir):
+    """True if a tray holds the tray.pid flock (the real singleton
+    guard). A reused pid in a stale tray.pid must not make send-test
+    wait 25s for a tray that does not exist."""
+    path = os.path.join(state_dir, "tray.pid")
     try:
-        with open(os.path.join(state_dir, "tray.pid")) as f:
-            return _pid_alive(int(f.read().strip()))
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
         return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True  # locked: a live tray owns it
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 
 
 def send_test(state_dir, pid, sessions_dir=None):
@@ -2005,6 +2367,11 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.enable and args.disable:
         p.error("--enable and --disable are mutually exclusive")
+    if (args.min_delay_seconds is not None
+            and args.min_delay_seconds < 0) or \
+            (args.max_delay_seconds is not None
+             and args.max_delay_seconds < 0):
+        p.error("delays must be >= 0 (negative fires before the reset)")
     if args.send_test is not None:
         return send_test(args.state_dir, args.send_test, args.sessions_dir)
     app_changed = False

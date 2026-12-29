@@ -8,6 +8,9 @@ Type=simple
 ExecStart=%h/git/quota-continue/continue-tray
 Restart=on-failure
 RestartSec=2
+# Stop/restart kills only the tray process: a terminal relaunched from
+# the tray may share this cgroup and must not die with the service.
+KillMode=process
 
 [Install]
 WantedBy=graphical-session.target

@@ -172,6 +172,8 @@ class TrayStateTests(unittest.TestCase):
         self.assertIn(0x5501, reqs)              # UI_DEV_CREATE
         evbit = [a for r, a in calls if r == 0x40045564]
         self.assertEqual(evbit, [1])             # plain int arg (EV_KEY)
+        keybits = [a for r, a in calls if r == 0x40045565]
+        self.assertIn(28, keybits)               # Enter registered (H5)
         self.assertTrue(all(isinstance(a, int)
                             for r, a in calls if r != 0x405C5503))
 
@@ -404,6 +406,7 @@ class TrayStateTests(unittest.TestCase):
                 with mock.patch.object(ct, "unwrapped_agents",
                                        return_value=[agent]), \
                         mock.patch.object(ct, "deliver_exact",
+                                          autospec=True,
                                           return_value=None), \
                         mock.patch.object(ct, "_window_focused",
                                           return_value=focused), \
@@ -422,6 +425,254 @@ class TrayStateTests(unittest.TestCase):
             res, df = run_case(True, cfg={"focused_typing": False})
             self.assertIsNone(res["method"])  # kill switch wins
             df.assert_not_called()
+
+    def test_deliver_exact_retry_never_types(self):
+        import types
+        import unittest.mock as mock
+        stub = types.SimpleNamespace(
+            codex_socket_deliver_default=lambda *a, **k: ("retry", "x"))
+        with mock.patch.object(ct, "_ca", return_value=stub), \
+                mock.patch.object(ct, "tiocsti_inject",
+                                  return_value=True) as ti:
+            # autospec-shaped: deliver_exact itself enforces the contract
+            self.assertEqual(
+                ct.deliver_exact("/dev/pts/9", "continue", app="codex",
+                                 cwd="/w"),
+                "retry")
+            ti.assert_not_called()
+
+    def test_layouts_parse_full_tuples_and_variants(self):
+        import unittest.mock as mock
+
+        class _Out:
+            stdout = "[('xkb', 'us+dvorak'), ('ibus', 'm17n')]"
+            returncode = 0
+
+        ct._LAYOUT_CACHE[0] = None
+        with mock.patch.object(ct.subprocess, "run", return_value=_Out()):
+            self.assertEqual(ct._layouts(), ["us+dvorak", "__unknown__"])
+        ct._LAYOUT_CACHE[0] = None
+        with mock.patch.object(ct, "_layouts", return_value=[]):
+            self.assertIsNotNone(ct._focused_text_ok("continue"))
+        with mock.patch.object(ct, "_layouts", return_value=["us+dvorak"]):
+            self.assertIsNotNone(ct._focused_text_ok("continue"))
+        with mock.patch.object(ct, "_layouts", return_value=["ru"]):
+            self.assertIsNotNone(ct._focused_text_ok("continue"))
+        with mock.patch.object(ct, "_layouts",
+                               return_value=["de+nodeadkeys"]):
+            self.assertIsNone(ct._focused_text_ok("continue"))
+
+    def test_corrupt_config_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "config.json")
+            ct._CONFIG_CACHE.pop(path, None)
+            with open(path, "w") as f:
+                f.write("{broken")
+            cfg = ct.read_config(td)
+            self.assertFalse(ct.apps_summary(cfg)["codex"]["enabled"])
+            self.assertFalse(ct.read_focused_typing(td))
+            # last-good wins once a good parse has been seen
+            with open(path, "w") as f:
+                json.dump({"apps": {"codex": {"enabled": True}}}, f)
+            ct.read_config(td)
+            with open(path, "w") as f:
+                f.write("{broken again")
+            self.assertTrue(
+                ct.apps_summary(ct.read_config(td))["codex"]["enabled"])
+
+    def test_explicit_disarm_overrides_identity(self):
+        targets = {"unwrapped:5:99": False}
+        self.assertIs(
+            ct.explicit_target_armed(targets, "unwrapped:5:99",
+                                     "unwrapped:5"),
+            False)
+        self.assertIsNone(
+            ct.explicit_target_armed({}, "unwrapped:5:99", "unwrapped:5"))
+
+    def test_tray_running_uses_flock_not_pid(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "tray.pid"), "w") as f:
+                f.write(str(os.getpid()))  # alive pid, but no flock held
+            self.assertFalse(ct._tray_running(td))
+
+    def test_relaunch_replays_wrapper_flags(self):
+        import unittest.mock as mock
+        launch = {"argv": ["codex", "--yolo"], "cwd": "/w",
+                  "wrapper_argv": ["--app", "codex", "--message", "go"]}
+        with mock.patch.object(ct.shutil, "which", return_value="/bin/ptyxis"):
+            cmd = ct.relaunch_command(launch)
+        self.assertIsNotNone(cmd)
+        _ca_idx = next(i for i, c in enumerate(cmd)
+                       if c.endswith("continue-agent"))
+        self.assertLess(cmd.index("--message"),
+                        cmd.index("--", _ca_idx))
+        self.assertIn("go", cmd)
+
+    def _fire_ctx(self, td, schedules, ca_stub):
+        import types
+        return types.SimpleNamespace(
+            ca=ca_stub, schedules=schedules, seen_resets={}, awaiting={},
+            state_dir=td, sessions_dir=td)
+
+    def test_fire_due_delivers_exact_without_bad_kwarg(self):
+        # C1 regression: fire path called deliver_exact(allow_focused=…)
+        # which raised TypeError and left the schedule looping forever.
+        # autospec makes any signature drift fail loudly here.
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "claude", "tty": "/dev/pts/9",
+                 "comm": "claude", "cwd": "/w", "starttime": "99"}
+        with tempfile.TemporaryDirectory() as td:
+            schedules = {4242: {"fire": 100.0, "agent": agent,
+                                "resets": None}}
+            ctx = self._fire_ctx(td, schedules, None)
+            state = {"enabled": True, "apps": {}, "focused_typing": False,
+                     "targets": {"unwrapped:4242:99": True}}
+            with mock.patch.object(ct, "unwrapped_agents",
+                                   return_value=[agent]), \
+                    mock.patch.object(ct, "notify", lambda *a: None), \
+                    mock.patch.object(ct, "deliver_exact", autospec=True,
+                                      return_value="tiocsti") as de:
+                ct._fire_due(ctx, state, 200.0)
+            de.assert_called_once()
+            self.assertNotIn("allow_focused", de.call_args.kwargs)
+            self.assertNotIn(4242, schedules)  # consumed, not looping
+
+    def test_fire_due_stale_target_never_delivers(self):
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "claude", "tty": "/dev/pts/9",
+                 "comm": "claude", "cwd": "/w", "starttime": "99"}
+        with tempfile.TemporaryDirectory() as td:
+            schedules = {4242: {"fire": 100.0, "agent": agent,
+                                "resets": None}}
+            ctx = self._fire_ctx(td, schedules, None)
+            state = {"enabled": True, "apps": {}, "focused_typing": False,
+                     "targets": {"unwrapped:4242:99": True}}
+            with mock.patch.object(ct, "unwrapped_agents",
+                                   return_value=[]), \
+                    mock.patch.object(ct, "deliver_exact",
+                                      autospec=True) as de:
+                ct._fire_due(ctx, state, 200.0)
+            de.assert_not_called()
+            self.assertNotIn(4242, schedules)
+
+    def test_fire_due_socket_retry_reschedules_without_typing(self):
+        import types
+        import time
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "codex", "tty": "/dev/pts/9",
+                 "comm": "codex", "cwd": "/w", "starttime": "99"}
+        resets = 1700003600
+        stub = types.SimpleNamespace(
+            find_codex_reset=lambda *a, **k: resets,
+            codex_socket_deliver_default=lambda *a, **k: ("retry", "boom"))
+        with tempfile.TemporaryDirectory() as td:
+            schedules = {4242: {"fire": 100.0, "agent": agent,
+                                "resets": resets}}
+            ctx = self._fire_ctx(td, schedules, stub)
+            state = {"enabled": True, "apps": {}, "focused_typing": False,
+                     "targets": {"unwrapped:4242:99": True}}
+            with mock.patch.object(ct, "unwrapped_agents",
+                                   return_value=[agent]), \
+                    mock.patch.object(ct, "deliver_exact",
+                                      autospec=True) as de:
+                ct._fire_due(ctx, state, float(resets))
+                for _ in range(50):
+                    if 4242 in schedules and \
+                            schedules[4242]["fire"] > resets + 10:
+                        break
+                    time.sleep(0.05)
+                    ct._fire_due(ctx, state, float(resets + 1))
+            de.assert_not_called()  # retry must never fall through to typing
+            self.assertIn(4242, schedules)
+            self.assertGreater(schedules[4242]["fire"], resets + 10)
+
+    def test_poll_noreset_episode_dedupes(self):
+        # H-1: a NORESET stop must be attempted exactly once per episode,
+        # not re-scheduled every poll while the session reads stopped.
+        import types
+        import unittest.mock as mock
+        sentinel = "__usage_noreset__:12345"
+        agent = {"pid": 4242, "app": "codex", "tty": "/dev/pts/9",
+                 "comm": "codex", "cwd": "/w", "starttime": "99"}
+        stub = types.SimpleNamespace(
+            USAGE_NORESET="__usage_noreset__",
+            find_codex_reset=lambda *a, **k: sentinel)
+        with tempfile.TemporaryDirectory() as td:
+            schedules, seen = {}, {}
+            ctx = types.SimpleNamespace(
+                ca=stub, schedules=schedules, seen_resets=seen,
+                last_poll=[0.0], state_dir=td, sessions_dir=td,
+                min_delay=180, max_delay=600, cwd_multi_warned={},
+                gui_probe={"thread": None, "box": None})
+            state = {"enabled": True, "apps": {},
+                     "targets": {"unwrapped:4242:99": True},
+                     "instances": []}
+            with mock.patch.object(ct, "notify", lambda *a: None):
+                ct._poll_unwrapped(ctx, state, [agent], 1000.0)
+                self.assertIn(4242, schedules)
+                self.assertEqual(schedules[4242]["resets"], sentinel)
+                # attempt marked seen (as _fire_due does), schedule gone
+                seen.setdefault("4242:99", set()).add(sentinel)
+                schedules.clear()
+                ctx.last_poll[0] = 0.0
+                ct._poll_unwrapped(ctx, state, [agent], 2000.0)
+            self.assertNotIn(4242, schedules)
+
+    def test_fire_due_noreset_sent_marks_seen(self):
+        import types
+        import time
+        import unittest.mock as mock
+        sentinel = "__usage_noreset__:12345"
+        agent = {"pid": 4242, "app": "codex", "tty": "/dev/pts/9",
+                 "comm": "codex", "cwd": "/w", "starttime": "99"}
+        stub = types.SimpleNamespace(
+            find_codex_reset=lambda *a, **k: sentinel,
+            codex_socket_deliver_default=lambda *a, **k: ("sent", "tid1"))
+        with tempfile.TemporaryDirectory() as td:
+            schedules = {4242: {"fire": 100.0, "agent": agent,
+                                "resets": sentinel}}
+            ctx = self._fire_ctx(td, schedules, stub)
+            state = {"enabled": True, "apps": {}, "focused_typing": False,
+                     "targets": {"unwrapped:4242:99": True}}
+            with mock.patch.object(ct, "unwrapped_agents",
+                                   return_value=[agent]), \
+                    mock.patch.object(ct, "notify", lambda *a: None), \
+                    mock.patch.object(ct, "deliver_exact",
+                                      autospec=True) as de:
+                ct._fire_due(ctx, state, 200.0)
+                for _ in range(50):
+                    if 4242 not in schedules:
+                        break
+                    time.sleep(0.05)
+                    ct._fire_due(ctx, state, 201.0)
+            de.assert_not_called()
+            _seen = ctx.seen_resets.get("4242:99", set())
+            self.assertIn(sentinel, _seen)
+            self.assertTrue(any(str(s).startswith("__noreset_lock__:")
+                                for s in _seen))
+
+    def test_poll_noreset_lockout_second_stop(self):
+        import types
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "codex", "tty": "/dev/pts/9",
+                 "comm": "codex", "cwd": "/w", "starttime": "99"}
+        stub = types.SimpleNamespace(
+            USAGE_NORESET="__usage_noreset__",
+            find_codex_reset=lambda *a, **k: "__usage_noreset__:99999")
+        with tempfile.TemporaryDirectory() as td:
+            schedules = {}
+            seen = {"4242:99": {"__noreset_lock__:1900"}}
+            ctx = types.SimpleNamespace(
+                ca=stub, schedules=schedules, seen_resets=seen,
+                last_poll=[0.0], state_dir=td, sessions_dir=td,
+                min_delay=180, max_delay=600, cwd_multi_warned={},
+                gui_probe={"thread": None, "box": None})
+            state = {"enabled": True, "apps": {},
+                     "targets": {"unwrapped:4242:99": True},
+                     "instances": []}
+            with mock.patch.object(ct, "notify", lambda *a: None):
+                ct._poll_unwrapped(ctx, state, [agent], 2000.0)
+            self.assertNotIn(4242, schedules)  # locked out despite new key
 
     def test_deliver_no_method_available(self):
         import shutil

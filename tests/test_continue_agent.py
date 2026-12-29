@@ -206,17 +206,13 @@ class ParseTests(unittest.TestCase):
             w = ca.Wrapper(args)
             w.log_f = io.StringIO()
             w.app_kind = "codex"
-            cwd = os.getcwd()
-            os.chdir(td)
-            try:
-                w.poll_sessions()
-                self.assertIsNotNone(w.pending)
-                self.assertTrue(w._still_capped("codex session file", resets))
-                # session resumes: newest line now uncapped primary
-                make_rollout(d, td, resets, used=3.0)
-                self.assertFalse(w._still_capped("codex session file", resets))
-            finally:
-                os.chdir(cwd)
+            w.cwd = td  # cwd captured at construction (deleted-cwd safe)
+            w.poll_sessions()
+            self.assertIsNotNone(w.pending)
+            self.assertTrue(w._still_capped("codex session file", resets))
+            # session resumes: newest line now uncapped primary
+            make_rollout(d, td, resets, used=3.0)
+            self.assertFalse(w._still_capped("codex session file", resets))
 
     def _bare_wrapper(self, td):
         import io
@@ -434,7 +430,8 @@ class ParseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sess = os.path.join(td, "sessions")
             d = os.path.join(sess, "2026", "12", "29")
-            older = make_rollout(d, td, 1700003600, used=100.0)
+            recent = int(time.time()) + 3600  # borrow requires near/future
+            older = make_rollout(d, td, recent, used=100.0)
             old = time.time() - 100
             os.utime(older, (old, old))
             # newest: stopped by usage limit but primary has no resets_at
@@ -450,7 +447,7 @@ class ParseTests(unittest.TestCase):
                     "type": "task_complete",
                     "error": {"codex_error_info":
                               "usage_limit_exceeded"}}}) + "\n")
-            self.assertEqual(ca.find_codex_reset(sess, td), 1700003600)
+            self.assertEqual(ca.find_codex_reset(sess, td), recent)
 
     def test_claude_notice_pattern_and_tail_rule(self):
         hit = ca.parse_try_again(
@@ -504,6 +501,352 @@ class ParseTests(unittest.TestCase):
             w.scan_output(f"try again at {when}.")  # TUI redraw of same notice
             self.assertEqual(w.pending, first)
 
+    def test_parse_clock_ranges(self):
+        import argparse
+        for bad in ("25:00", "12:60", "23:59:60", "24:00"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                ca.parse_clock(bad)
+        self.assertEqual(ca.parse_clock("23:59:58"), (23, 59, 58, True))
+
+    def test_ansi_osc_st_terminator(self):
+        self.assertEqual(ca.ANSI_RE.sub("", "\x1b]0;title\x1b\\hello\r"),
+                         "hello")
+
+    def test_claude_still_limited_skips_metadata_and_requires_cwd(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = os.path.join(td, "projects", "p")
+            os.makedirs(proj)
+
+            def write(name, entries):
+                with open(os.path.join(proj, name), "w") as f:
+                    for e in entries:
+                        f.write(json.dumps(e) + "\n")
+
+            limit = {"type": "assistant", "cwd": td,
+                     "isApiErrorMessage": True,
+                     "message": {"content": "session limit reached"}}
+            meta = {"type": "queue-operation", "cwd": td}
+            write("a.jsonl", [limit, meta])
+            # metadata after the limit error must not hide it (H1)
+            self.assertTrue(ca._claude_still_limited(td, projects=os.path.join(td, "projects")))
+            # resumed: newest conversational entry is normal -> False
+            write("a.jsonl", [limit, {"type": "assistant", "cwd": td,
+                                      "message": {"content": "working"}}])
+            self.assertFalse(ca._claude_still_limited(td, projects=os.path.join(td, "projects")))
+            # cwd-less/newest-other-cwd files never decide (M10)
+            write("a.jsonl", [{"type": "assistant",
+                               "message": {"content": "hi"}}])
+            self.assertTrue(ca._claude_still_limited(td, projects=os.path.join(td, "projects")))
+            write("a.jsonl", [{"type": "assistant", "cwd": "/elsewhere",
+                               "message": {"content": "hi"}}])
+            self.assertTrue(ca._claude_still_limited(td, projects=os.path.join(td, "projects")))
+
+    def test_usage_noreset_propagates_without_borrow(self):
+        with tempfile.TemporaryDirectory() as td:
+            sess = os.path.join(td, "sessions")
+            d = os.path.join(sess, "2026", "12", "29")
+            os.makedirs(d)
+            path = os.path.join(d, "rollout-2026-12-29T02-00-00-only.jsonl")
+            with open(path, "w") as f:
+                f.write(json.dumps({"type": "session_meta", "payload": {
+                    "cwd": td, "thread_source": "user"}}) + "\n")
+                f.write(json.dumps({"type": "event_msg", "payload": {
+                    "type": "task_complete",
+                    "error": {"codex_error_info":
+                              "usage_limit_exceeded"}}}) + "\n")
+            got = ca.find_codex_reset(sess, td)
+            self.assertTrue(str(got).startswith(ca.USAGE_NORESET))
+
+    def test_socket_rpc_error_on_list_is_retry_not_unknown(self):
+        def call(method, params):
+            raise ca.RpcError({"code": -32000, "message": "boom"})
+
+        status, _ = ca.codex_socket_deliver(
+            call, "/w", "continue", 1700000000)
+        self.assertEqual(status, "retry")
+
+        def call404(method, params):
+            raise ca.RpcError({"code": -32601, "message": "not found"})
+
+        status, _ = ca.codex_socket_deliver(
+            call404, "/w", "continue", 1700000000)
+        self.assertEqual(status, "not_sent_safe")
+
+    def test_mouse_and_split_replies_not_keystrokes(self):
+        self.assertFalse(ca.is_user_keystroke(b"\x1b[<0;10;20M"))
+        self.assertFalse(ca.is_user_keystroke(b"\x1b[<65;10;20m"))
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            self.assertEqual(w._filter_input(b"\x1b[<0;1"), b"")
+            self.assertEqual(
+                w._filter_input(b"0;20Mhello"), b"hello")
+
+    def test_app_delays_clamp_and_min_alone(self):
+        cfg = {"apps": {"codex": {"min_delay_seconds": 900}}}
+        self.assertEqual(ca.app_delays(cfg, "codex", 180, 600), (900, 900))
+        cfg = {"apps": {"codex": {"min_delay_seconds": -5,
+                                  "max_delay_seconds": -1}}}
+        self.assertEqual(ca.app_delays(cfg, "codex", 180, 600), (0, 0))
+        cfg = {"apps": {"codex": {"min_delay_seconds": True}}}
+        self.assertEqual(ca.app_delays(cfg, "codex", 180, 600), (180, 600))
+
+    def test_targets_list_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            with open(os.path.join(td, "targets.json"), "w") as f:
+                json.dump([1, 2, 3], f)
+            self.assertTrue(w._window_armed())
+
+    def test_corrupt_config_at_startup_fails_closed(self):
+        import types
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "config.json"), "w") as f:
+                f.write("{not json")
+            args = types.SimpleNamespace(
+                min_delay_seconds=180, max_delay_seconds=600,
+                no_notify=True, no_session_file=False, sessions_dir=td,
+                control_file=os.path.join(td, "enabled"),
+                no_control_file=False, message=None)
+            w = ca.Wrapper(args)
+            self.assertFalse(ca.app_enabled(w._read_cfg(), "codex"))
+
+    def test_draft_blocks_pty_send_and_aborted_no_awaiting(self):
+        import io
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            w.log_f = io.StringIO()
+            master, slave = os.openpty()
+            try:
+                w.master = master
+                w._note_input(b"hel")
+                self.assertEqual(w._draft, 3)
+                self.assertFalse(
+                    w._pty_send("codex session file", 1700000000, 1700000000))
+                self.assertEqual(bytes(w._to_child), b"")
+                self.assertIsNone(w.awaiting)  # aborted: no resume check
+                w.record_send("codex session file", 1700000000,
+                              1700000000, sent=True)
+                self.assertIsNotNone(w.awaiting)
+                w._note_input(b"\r")  # Enter submits draft -> cleared
+                w._to_child.clear()
+                self.assertTrue(
+                    w._pty_send("output 'try again at'", None, 42))
+                # flushed straight to the pty (queue drained)
+                r, _, _ = select.select([master], [], [], 1)
+                self.assertTrue(r)
+                self.assertEqual(os.read(master, 100), b"continue")
+            finally:
+                os.close(master)
+                os.close(slave)
+
+    def test_draft_ignores_arrows_and_ctrl_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            w._note_input(b"\x1b[A\x1b[5~\x1b[Z")  # Up, PgUp, Shift+Tab
+            self.assertEqual(w._draft, 0)
+            w._note_input("á".encode())
+            self.assertEqual(w._draft, 1)  # one CHARACTER, not 2 bytes
+            w._note_input(b"\x7f")
+            self.assertEqual(w._draft, 0)
+            w._note_input(b"abc\x15")  # Ctrl-U clears line
+            self.assertEqual(w._draft, 0)
+            w._note_input(b"hi\x1b\r")  # Alt+Enter: not a submit
+            self.assertEqual(w._draft, 2)
+            w._note_input(b"bye\n")  # LF alone does not submit
+            self.assertEqual(w._draft, 5)
+
+    def test_noreset_guess_and_output_precedence(self):
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            w.app_kind = "codex"
+            now = time.time()
+            self.assertTrue(w.schedule(now + 600, "output 'try again at'",
+                                       episode=now))
+            # NORESET session guess must not replace output time
+            self.assertFalse(w.schedule(now + 60, "codex session file",
+                                        force=True, resets=None))
+            self.assertTrue(w.pending[1].startswith("output"))
+            w2 = self._bare_wrapper(td)
+            w2.app_kind = "codex"
+            self.assertTrue(w2.schedule(now + 60, "codex session file",
+                                        force=True, resets=None))
+            # output time replaces the guess
+            self.assertTrue(w2.schedule(now + 3600, "output 'try again at'",
+                                        episode=now))
+            self.assertTrue(w2.pending[1].startswith("output"))
+
+    def test_still_capped_noreset_requires_session_stop(self):
+        import unittest.mock as mock
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            w.app_kind = "codex"
+            w.cwd = td
+            with mock.patch.object(ca, "find_codex_reset",
+                                    return_value=None):
+                self.assertFalse(
+                    w._still_capped("codex session file", None))
+            with mock.patch.object(ca, "find_codex_reset",
+                                    return_value=ca.USAGE_NORESET):
+                self.assertTrue(
+                    w._still_capped("codex session file", None))
+
+    def test_claude_transcript_cd_still_matches_launch_cwd(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = os.path.join(td, "projects", "p")
+            os.makedirs(proj)
+            path = os.path.join(proj, "a.jsonl")
+            with open(path, "w") as f:
+                f.write(json.dumps({"type": "assistant", "cwd": td,
+                                    "message": {"content": "hi"}}) + "\n")
+                f.write(json.dumps({"type": "assistant",
+                                    "cwd": os.path.join(td, "sub"),
+                                    "isApiErrorMessage": True,
+                                    "message": {"content": "limit"}}) + "\n")
+            self.assertTrue(ca._claude_still_limited(
+                td, projects=os.path.join(td, "projects")))
+
+    def test_noreset_lockout_blocks_second_stop(self):
+        import unittest.mock as mock
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            w.app_kind = "codex"
+            w.cwd = td
+            w._last_noreset_send = time.time()
+            with mock.patch.object(
+                    ca, "find_codex_reset",
+                    return_value=f"{ca.USAGE_NORESET}:99999"):
+                w.poll_sessions()
+                self.assertIsNone(w.pending)  # new stop mtime, still locked
+            w._last_noreset_send = 0.0
+            with mock.patch.object(
+                    ca, "find_codex_reset",
+                    return_value=f"{ca.USAGE_NORESET}:99999"):
+                w.poll_sessions()
+                self.assertIsNotNone(w.pending)
+
+    def test_cancel_output_fire_no_noreset_rearm(self):
+        import unittest.mock as mock
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            w.app_kind = "codex"
+            w.cwd = td
+            now = time.time()
+            self.assertTrue(w.schedule(now + 14400, "output 'try again at'",
+                                       episode=now))
+            sentinel = f"{ca.USAGE_NORESET}:777"
+            with mock.patch.object(ca, "find_codex_reset",
+                                   return_value=sentinel):
+                w.poll_sessions()  # guess refused; key stays seen
+                self.assertTrue(w.pending[1].startswith("output"))
+                w.cancel("user input")
+                w.poll_sessions()  # must NOT re-arm the guess
+            self.assertIsNone(w.pending)
+
+    def test_claude_any_matching_transcript_limited(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = os.path.join(td, "projects", "p")
+            os.makedirs(proj)
+            older = os.path.join(proj, "older.jsonl")
+            newer = os.path.join(proj, "newer.jsonl")
+            with open(older, "w") as f:
+                f.write(json.dumps(
+                    {"type": "assistant", "cwd": td,
+                     "isApiErrorMessage": True,
+                     "message": {"content": "session limit"}}) + "\n")
+            with open(newer, "w") as f:
+                f.write(json.dumps(
+                    {"type": "assistant", "cwd": td,
+                     "message": {"content": "resumed fine"}}) + "\n")
+            old = time.time() - 100
+            os.utime(older, (old, old))  # peer resumed first (newest file)
+            self.assertTrue(ca._claude_still_limited(
+                td, projects=os.path.join(td, "projects")))
+
+    def test_draft_paste_and_kitty(self):
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            w._note_input(b"\x1b[200~hello\rworld\x1b[201~")
+            self.assertEqual(w._draft, 11)  # paste CR is literal text
+            w._note_input(b"\x1b[97;1:3u")  # kitty key-release: no-op
+            self.assertEqual(w._draft, 11)
+            w._note_input(b"\x1b[99;5u")  # kitty Ctrl-C clears
+            self.assertEqual(w._draft, 0)
+            w._note_input(b"abc\x1b[99;5u")  # in-order: text then clear
+            self.assertEqual(w._draft, 0)
+            w._note_input(b"ab\x1b[13;1:3u")  # Enter RELEASE must not clear
+            self.assertEqual(w._draft, 2)
+            w._note_input(b"\x1b[117;5u")  # kitty Ctrl-U (cp 117) clears
+            self.assertEqual(w._draft, 0)
+            w._note_input(b"xy\x1b[99;133u")  # Ctrl-C+NumLock clears
+            self.assertEqual(w._draft, 0)
+
+    def test_limited_future_reset_keeps_episode_key(self):
+        import io
+        import threading
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            w.log_f = io.StringIO()
+            w.app_kind = "codex"
+            now = time.time()
+            resets_r = int(now) + 3600
+            future_ra = int(now) + 7200
+            t = threading.Thread(target=lambda: None)
+            t.start()
+            t.join()
+            w._sock_job = {
+                "thread": t,
+                "box": {"v": ("limited", {"rateLimits": {"primary": {
+                    "resetsAt": future_ra}}})},
+                "src": "codex session file", "resets": resets_r,
+                "ep": resets_r, "episode": resets_r,
+                "first_attempt": now, "cancelled": False}
+            self.assertTrue(w._finish_sock_job())
+            self.assertIsNotNone(w.pending)
+            self.assertEqual(w.pending[2], resets_r)  # episode key intact
+            self.assertGreater(w.pending[0], future_ra)
+
+    def test_cancelled_episode_no_output_rearm(self):
+        import unittest.mock as mock
+        with tempfile.TemporaryDirectory() as td:
+            w = self._bare_wrapper(td)
+            w.app_kind = "codex"
+            w.cwd = td
+            resets_r = int(time.time()) + 3600
+            when = datetime.datetime.fromtimestamp(
+                resets_r).strftime("%-I:%M %p")
+            notice = f"usage limit try again at {when}."
+            with mock.patch.object(ca, "find_codex_reset",
+                                   return_value=resets_r):
+                w.poll_sessions()
+                self.assertIsNotNone(w.pending)  # poll armed exact R
+                w.scan_output(notice)  # refused: exact source pending
+                self.assertEqual(w.pending[2], resets_r)
+                w.cancel("user input")  # records R as cancelled
+                self.assertIsNone(w.pending)
+                w.scan_output(notice)  # redraw must NOT re-arm
+            self.assertIsNone(w.pending)
+
+    def test_cwd_captured_survives_deletion(self):
+        import types
+        with tempfile.TemporaryDirectory() as td:
+            work = os.path.join(td, "work")
+            os.makedirs(work)
+            args = types.SimpleNamespace(
+                min_delay_seconds=180, max_delay_seconds=600,
+                no_notify=True, no_session_file=False,
+                sessions_dir=td,
+                control_file=os.path.join(td, "enabled"),
+                no_control_file=False, message=None)
+            cwd = os.getcwd()
+            os.chdir(work)
+            try:
+                w = ca.Wrapper(args)
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(w.cwd, work)
+            os.rmdir(work)  # wrapper must keep working with captured cwd
+            self.assertEqual(w.cwd, work)
+
 
 FAKE_AGENT = r"""
 import sys
@@ -538,6 +881,22 @@ def spawn_wrapper(td, resets_at, initial_enabled=True):
     return proc, master, control
 
 
+def _reap(proc, master):
+    """Kill the wrapper process group, reap it, close the pty master."""
+    try:
+        os.killpg(proc.pid, 9)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+    try:
+        os.close(master)
+    except OSError:
+        pass
+
+
 def read_until(master, needle, deadline):
     buf = b""
     while time.time() < deadline:
@@ -566,7 +925,7 @@ class IntegrationTests(unittest.TestCase):
                 self.assertIn(b"GOT:continue", out)
                 self.assertGreaterEqual(time.time(), resets - 1)
             finally:
-                os.killpg(proc.pid, 9)
+                _reap(proc, master)
 
     def test_tray_disabled_blocks_then_enable_fires(self):
         with tempfile.TemporaryDirectory() as td:
@@ -582,7 +941,7 @@ class IntegrationTests(unittest.TestCase):
                                  time.time() + 10)
                 self.assertIn(b"GOT:continue", out)
             finally:
-                os.killpg(proc.pid, 9)
+                _reap(proc, master)
 
     def test_tray_window_disarm_blocks_then_arm_fires(self):
         with tempfile.TemporaryDirectory() as td:
@@ -600,7 +959,7 @@ class IntegrationTests(unittest.TestCase):
                                  time.time() + 10)
                 self.assertIn(b"GOT:continue", out)
             finally:
-                os.killpg(proc.pid, 9)
+                _reap(proc, master)
 
     def test_user_input_cancels(self):
         with tempfile.TemporaryDirectory() as td:
@@ -616,7 +975,7 @@ class IntegrationTests(unittest.TestCase):
                                   resets + 4)
                 self.assertNotIn(b"GOT:continue", out2)
             finally:
-                os.killpg(proc.pid, 9)
+                _reap(proc, master)
 
 
 if __name__ == "__main__":

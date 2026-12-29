@@ -17,7 +17,7 @@ No dependencies beyond Python 3.11+ stdlib (tray: Gtk3 + libayatana-appindicator
 Nothing changes on screen. At reset + random 180–600s the wrapper writes
 `continue\r` to the agent's pty and the live session carries on. Keypresses
 from you while a fire is pending cancel it. Schedule/fire/cancel events go to
-`~/.local/state/continue-agent.log` and a desktop notification.
+`~/.local/state/continue-agent/continue-agent.log` and a desktop notification.
 
 ## Why a pty wrapper (research findings)
 
@@ -43,8 +43,12 @@ writing "continue" to it works in a background tab on any Wayland compositor.
 
 1. **Codex session file (exact):** polls `~/.codex/sessions/**/rollout-*.jsonl`
    for the file whose `session_meta.cwd` matches your cwd, touched after the
-   wrapper launched, and whose newest `rate_limits` caps the **primary
-   (5-hour) window** at `used_percent >= 100` (weekly-only caps don't trigger).
+   wrapper launched, and whose newest evidence stops at the **primary
+   (5-hour) window**: either `used_percent >= 100`, or the latest
+   `task_complete` error is `usage_limit_exceeded` (real stops occur at
+   95–99% or with no primary snapshot). Weekly-only caps don't trigger.
+   Two wrapped Codex sessions in the same cwd disable session-file
+   scheduling in both (cwd matching would be ambiguous).
    Codex writes the exact `resets_at` epoch there — e.g. the session capped
    today has `resets_at` epoch — the printed "try again at 11:14 PM"
    notice is that epoch truncated to the minute.
@@ -57,9 +61,11 @@ writing "continue" to it works in a background tab on any Wayland compositor.
 For Codex, a send happens **only if the session is still stopped by the
 5-hour limit at fire time**: fires are re-verified against the newest
 primary window (manual resume or an already-rolled window skips the send;
-socket outcomes active/ambiguous/unknown never fall through to typing),
-and any keypress in a wrapped terminal cancels a pending fire. Other apps
-have no session-file re-verification (cancel-on-type + notice shape only).
+socket outcomes active/ambiguous/unknown/retry never fall through to typing),
+and any keypress in a wrapped terminal cancels a pending fire. Claude
+re-verifies at fire time against its newest transcript entry for the cwd;
+OpenCode cancels if substantial new output arrived since the notice.
+Neither has Codex's exact session-file re-verification.
 `--at` and tray `--send-test` are explicit manual overrides.
 
 **No infinite continue**, even if the session doesn't resume after a send:
@@ -134,10 +140,14 @@ Top-bar icon shows state: `emblem-ok` + next-fire time label when enabled,
        owner is required, so only the agent's own shell can inject);
     3. focused-window typing (`ydotool`/built-in uinput), engaged
        **automatically** when exact methods fail, but only after AT-SPI
-       verifies the target window actually has focus (warn + defer 30s,
-       up to 3x, otherwise abort), the session is unlocked, and the text
-       is typable on the current layout. Kill switch: config
-       `"focused_typing": false` / `--no-focused-typing`.
+       verifies the target window actually has focus (re-verified just
+       before typing and again before Enter; warn + defer 30s, up to 3x,
+       otherwise abort), the session is unlocked, and the text is typable
+       on the current layout. Kill switch: config
+       `"focused_typing": false` / `--no-focused-typing`. This gate
+       matches the AT-SPI app pid, so it can only pass for GUI apps whose
+       pid owns the window; terminal CLI agents (window owner = terminal
+       emulator, tab ambiguous) rely on socket/TIOCSTI.
     If no path works it logs/notifies a failure instead of typing
     somewhere random. Agents with no pts (daemons/helpers) are not
     listed (OpenCode Desktop excepted: GUI, focused paths only).
@@ -146,8 +156,9 @@ Top-bar icon shows state: `emblem-ok` + next-fire time label when enabled,
     Codex GUI shares the Codex app-server socket (exact-thread delivery,
     scheduled automatically like Codex CLI). Claude GUI/OpenCode Desktop
     have no automatic schedule source: they deliver only via explicit
-    `--send-test` with focused typing opted in (their embedded CLIs also
-    have native auto-continue upstream).
+    `--send-test`. Focused typing is **on by default** (AT-SPI-gated,
+    with a 10s warning delay on the tray path; kill switch above).
+    Their embedded CLIs also have native auto-continue upstream.
 
 The tray also **auto-restarts itself** whenever `continue-tray` or
 `continue-agent` changes on disk (syntax-checked, deferred while a send
@@ -203,14 +214,18 @@ r=$(python3 -c '
 import glob,json,os
 fs=sorted(glob.glob(os.path.expanduser("~/.codex/sessions/**/rollout-*.jsonl"),recursive=True),key=os.path.getmtime,reverse=True)
 for p in fs:
-    for line in open(p):
+    lines=open(p).read().splitlines()
+    if not lines: continue
+    meta=json.loads(lines[0]).get("payload") or {}
+    if (meta.get("cwd") or os.getcwd()) != os.getcwd(): continue
+    for line in reversed(lines):
         pl=json.loads(line).get("payload") or {}
-        if (pl.get("cwd") or os.getcwd()) != os.getcwd(): break
         rl=pl.get("rate_limits") or {}
         prim=rl.get("primary") or {}
         if (prim.get("used_percent") or 0)>=100 and prim.get("resets_at"):
             print(prim["resets_at"]); raise SystemExit
 ')
+[ -n "$r" ] || { echo "no capped Codex session found for this cwd"; exit 1; }
 d=$((180 + RANDOM % 421)); s=$((r + d - $(date +%s))); [ $s -lt 5 ] && s=5
 echo "resuming in ${s}s"
 sleep $s; codex resume --last "continue"
@@ -225,7 +240,7 @@ session (same cwd) and sends `continue` as its initial prompt.
 python3 -m unittest discover -s tests -v
 ```
 
-55 tests: time/session parsers, 5h-only gating, no-infinite-send guarantees, delay bounds, per-app classification/config, socket-delivery logic, auto-arm/relaunch records,
+89 tests: time/session parsers, 5h-only gating, no-infinite-send guarantees, delay bounds, per-app classification/config, socket-delivery logic, tray fire-path delivery/retry/stale-target,
 tray state/targets/agent detection, TIOCSTI/uinput graceful failure, plus
 integration tests driving the wrapper and a fake agent through real ptys
 (auto-fire at reset, cancel-on-input, tray disable/enable, per-window and
