@@ -390,6 +390,39 @@ class TrayStateTests(unittest.TestCase):
         with mock.patch.object(ct, "_layouts", return_value=["fr"]):
             self.assertIsNotNone(orig("warm"))
 
+    def test_execute_send_test_focused_gate(self):
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "claude-desktop", "tty": "",
+                 "comm": "claude-desktop", "cwd": "/w"}
+        with tempfile.TemporaryDirectory() as td:
+            def run_case(focused, cfg=None):
+                if cfg is not None:
+                    with open(os.path.join(td, "config.json"), "w") as f:
+                        json.dump(cfg, f)
+                elif os.path.exists(os.path.join(td, "config.json")):
+                    os.unlink(os.path.join(td, "config.json"))
+                with mock.patch.object(ct, "unwrapped_agents",
+                                       return_value=[agent]), \
+                        mock.patch.object(ct, "deliver_exact",
+                                          return_value=None), \
+                        mock.patch.object(ct, "_window_focused",
+                                          return_value=focused), \
+                        mock.patch.object(ct, "deliver_focused",
+                                          return_value="uinput-focused") as df:
+                    res = ct.execute_send_test(td, 4242, focused_ok=True)
+                return res, df
+
+            res, df = run_case(True)   # auto (default): focused -> types
+            self.assertEqual(res["method"], "uinput-focused")
+            df.assert_called_once()
+            res, df = run_case(False)  # not focused -> never types
+            self.assertIsNone(res["method"])
+            self.assertIn("not focused", res.get("focused_skipped", ""))
+            df.assert_not_called()
+            res, df = run_case(True, cfg={"focused_typing": False})
+            self.assertIsNone(res["method"])  # kill switch wins
+            df.assert_not_called()
+
     def test_deliver_no_method_available(self):
         import shutil
         if shutil.which("ydotool") or os.access("/dev/uinput", os.W_OK):
