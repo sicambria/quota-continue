@@ -29,6 +29,7 @@ Usage:
   continue-tray --enable / --disable   flip the toggle without the GUI
 """
 import argparse
+import contextlib
 import datetime
 import fcntl
 import glob
@@ -37,6 +38,7 @@ import importlib.util
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -90,6 +92,7 @@ APP_LABELS = {
     "opencode-desktop": "OpenCode Desktop",
 }
 DESKTOP_APPS = ("codex-desktop", "claude-desktop", "opencode-desktop")
+GUI_ORIGINATORS = ("Codex Desktop", "codex_work_desktop")
 CODEX_KINDS = ("codex", "codex-desktop")
 
 
@@ -147,21 +150,51 @@ def apps_summary(cfg):
     return out
 
 
+@contextlib.contextmanager
+def _state_lock(state_dir):
+    """Exclusive flock around state-file read-modify-write cycles."""
+    os.makedirs(state_dir, exist_ok=True)
+    fd = os.open(os.path.join(state_dir, ".lock"), os.O_RDWR | os.O_CREAT,
+                 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _read_targets_strict(state_dir):
+    path = os.path.join(state_dir, "targets.json")
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}, False
+    except (OSError, ValueError):
+        return {}, True
+    return (data, False) if isinstance(data, dict) else ({}, True)
+
+
 def set_app_field(state_dir, app, **fields):
     """Set fields on apps.<app> in config.json; value None removes the key."""
-    cfg, corrupt = _read_config_strict(state_dir)
-    if corrupt:
-        raise ValueError("config.json corrupt; refusing to overwrite")
-    apps = cfg.get("apps") if isinstance(cfg.get("apps"), dict) else {}
-    entry = dict(apps.get(app) or {})
-    for k, v in fields.items():
-        if v is None:
-            entry.pop(k, None)
-        else:
-            entry[k] = v
-    apps[app] = entry
-    cfg["apps"] = apps
-    write_config(state_dir, cfg)
+    with _state_lock(state_dir):
+        cfg, corrupt = _read_config_strict(state_dir)
+        if corrupt:
+            raise ValueError("config.json corrupt; refusing to overwrite")
+        apps = cfg.get("apps") if isinstance(cfg.get("apps"), dict) else {}
+        entry = dict(apps.get(app) or {})
+        for k, v in fields.items():
+            if v is None:
+                entry.pop(k, None)
+            else:
+                entry[k] = v
+        apps[app] = entry
+        cfg["apps"] = apps
+        write_config(state_dir, cfg)
 
 
 def app_delays(cfg, app, lo, hi):
@@ -190,11 +223,12 @@ def write_message(state_dir, message):
     message = message.strip()
     if not message:
         raise ValueError("message must not be empty")
-    cfg, corrupt = _read_config_strict(state_dir)
-    if corrupt:
-        raise ValueError("config.json corrupt; refusing to overwrite")
-    cfg["message"] = message
-    write_config(state_dir, cfg)
+    with _state_lock(state_dir):
+        cfg, corrupt = _read_config_strict(state_dir)
+        if corrupt:
+            raise ValueError("config.json corrupt; refusing to overwrite")
+        cfg["message"] = message
+        write_config(state_dir, cfg)
 
 
 def load_launches(state_dir):
@@ -219,16 +253,17 @@ def identity_armed(state_dir, app, cwd):
 
 
 def set_auto_arm(state_dir, app, cwd, armed):
-    cfg, corrupt = _read_config_strict(state_dir)
-    if corrupt:
-        raise ValueError("config.json corrupt; refusing to overwrite")
-    lst = [e for e in auto_arm_list(state_dir)
-           if not (isinstance(e, dict) and e.get("app") == app
-                   and e.get("cwd") == cwd)]
-    if armed:
-        lst.append({"app": app, "cwd": cwd})
-    cfg["auto_arm"] = lst
-    write_config(state_dir, cfg)
+    with _state_lock(state_dir):
+        cfg, corrupt = _read_config_strict(state_dir)
+        if corrupt:
+            raise ValueError("config.json corrupt; refusing to overwrite")
+        lst = [e for e in auto_arm_list(state_dir)
+               if not (isinstance(e, dict) and e.get("app") == app
+                       and e.get("cwd") == cwd)]
+        if armed:
+            lst.append({"app": app, "cwd": cwd})
+        cfg["auto_arm"] = lst
+        write_config(state_dir, cfg)
 
 
 def relaunch_command(launch):
@@ -252,11 +287,12 @@ def read_focused_typing(state_dir):
 
 
 def set_focused_typing(state_dir, enabled):
-    cfg, corrupt = _read_config_strict(state_dir)
-    if corrupt:
-        raise ValueError("config.json corrupt; refusing to overwrite")
-    cfg["focused_typing"] = bool(enabled)
-    write_config(state_dir, cfg)
+    with _state_lock(state_dir):
+        cfg, corrupt = _read_config_strict(state_dir)
+        if corrupt:
+            raise ValueError("config.json corrupt; refusing to overwrite")
+        cfg["focused_typing"] = bool(enabled)
+        write_config(state_dir, cfg)
 
 
 def read_targets(state_dir):
@@ -297,17 +333,29 @@ def _prune_dead_targets(targets):
 
 def write_target(state_dir, key, armed):
     os.makedirs(state_dir, exist_ok=True)
-    targets = read_targets(state_dir)
-    _prune_dead_targets(targets)
-    targets[str(key)] = bool(armed)
-    path = os.path.join(state_dir, "targets.json")
-    tmp = f"{path}.tmp{os.getpid()}.{random.randrange(1 << 30)}"
-    with open(tmp, "w") as f:
-        json.dump(targets, f)
-    os.replace(tmp, path)
+    with _state_lock(state_dir):
+        targets, corrupt = _read_targets_strict(state_dir)
+        if corrupt:
+            raise ValueError("targets.json corrupt; refusing to overwrite")
+        _prune_dead_targets(targets)
+        targets[str(key)] = bool(armed)
+        path = os.path.join(state_dir, "targets.json")
+        tmp = f"{path}.tmp{os.getpid()}.{random.randrange(1 << 30)}"
+        with open(tmp, "w") as f:
+            json.dump(targets, f)
+        os.replace(tmp, path)
 
 
 # -- state aggregation ------------------------------------------------------------
+
+def _raw_starttime(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+        return stat[stat.rfind(")") + 2:].split()[19]
+    except (OSError, IndexError):
+        return ""
+
 
 def _pid_alive(pid):
     try:
@@ -349,15 +397,19 @@ def load_state(state_dir, now=None):
         try:
             with open(path) as f:
                 inst = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if now - float(inst.get("updated", 0)) > STALE_SECONDS:
-            continue
-        try:
+            if not isinstance(inst, dict):
+                continue
             pid_val = int(inst.get("pid") or 0)
-        except (TypeError, ValueError):
+            updated = float(inst.get("updated") or 0)
+        except (OSError, ValueError, TypeError):
             continue
         if not _pid_alive(pid_val):
+            continue
+        # Alive but stale (e.g. after suspend) still counts as running;
+        # guard against pid reuse via starttime when both are known.
+        inst_start = str(inst.get("starttime") or "")
+        if inst_start and inst_start != "0" \
+                and _raw_starttime(pid_val) not in (inst_start, ""):
             continue
         instances.append(inst)
     pending = [i for i in instances if i.get("pending_fire")]
@@ -366,12 +418,14 @@ def load_state(state_dir, now=None):
     return {
         "enabled": read_enabled(state_dir),
         "focused_typing": read_focused_typing(state_dir),
+        "config_corrupt": _read_config_strict(state_dir)[1],
         "message": read_message(state_dir),
         "apps": apps_summary(read_config(state_dir)),
         "targets": read_targets(state_dir),
         "count": len(instances),
         "instances": [
             {"pid": i.get("pid"), "starttime": i.get("starttime"),
+             "enabled": i.get("enabled", True),
              "cwd": i.get("cwd"),
              "child_pid": i.get("child_pid"),
              "app": i.get("app"), "message": i.get("message"),
@@ -674,43 +728,64 @@ def _ca():
 SENT_LIKE = ("codex-socket", "tiocsti", "ydotool-focused", "uinput-focused")
 
 
-def _focused_text_ok(text):
-    """Reject text that focused typing cannot reproduce (unmapped chars,
-    or y/z on a Hungarian layout where they swap). Returns error or None."""
-    bad = [ch for ch in text if ch not in _CHAR_TO_KEY]
-    if bad:
-        return f"untypable characters: {bad!r}"
-    if any(ch in "yYzZ" for ch in text) and _layout_is_hu():
-        return "y/z unavailable on current (hu) keyboard layout"
-    return None
+def _layouts():
+    """Configured input-source layouts via gsettings (cached 60s)."""
+    now = time.monotonic()
+    if _LAYOUT_CACHE[0] is not None and now - _LAYOUT_CACHE[1] < 60:
+        return _LAYOUT_CACHE[0]
+    layouts = []
+    try:
+        out = subprocess.run(
+            ["gsettings", "get", "org.gnome.desktop.input-sources",
+             "sources"], capture_output=True, text=True, timeout=3)
+        layouts = re.findall(r"'([a-z]{2})'", out.stdout)
+    except Exception:
+        pass
+    _LAYOUT_CACHE[0], _LAYOUT_CACHE[1] = layouts, now
+    return layouts
 
 
-_LAYOUT_HU = [None]
+_LAYOUT_CACHE = [None, 0.0]
 
 
 def _layout_is_hu():
-    if _LAYOUT_HU[0] is None:
-        _LAYOUT_HU[0] = False
-        try:
-            out = subprocess.run(
-                ["gsettings", "get", "org.gnome.desktop.input-sources",
-                 "sources"], capture_output=True, text=True, timeout=3)
-            _LAYOUT_HU[0] = "'hu" in out.stdout or '"hu' in out.stdout
-        except Exception:
-            pass
-    return _LAYOUT_HU[0]
+    return any(l.startswith("hu") for l in _layouts())
+
+
+def _focused_text_ok(text):
+    """Reject text focused typing cannot reproduce on this layout.
+
+    US layout: full _CHAR_TO_KEY map. Any non-US layout: letters and
+    spaces only, minus y/z (hu/de swap varies), minus a/q/w/m on fr/be.
+    """
+    layouts = _layouts()
+    non_us = [l for l in layouts if l != "us"]
+    if not non_us:
+        bad = [ch for ch in text if ch not in _CHAR_TO_KEY]
+        return f"untypable characters: {bad!r}" if bad else None
+    banned = set("yYzZ")
+    if any(l in ("fr", "be") for l in non_us):
+        banned |= set("aqwmAQWM")
+    for ch in text:
+        if ch == " ":
+            continue
+        if ch.isalpha() and ch.isascii() and ch not in banned:
+            continue
+        return f"character {ch!r} not safely typable on layout {non_us}"
+    return None
 
 
 def _session_locked():
+    """Fail closed: locked unless ScreenSaver clearly reports false."""
     try:
         out = subprocess.run(
             ["gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver",
              "--object-path", "/org/gnome/ScreenSaver",
              "--method", "org.gnome.ScreenSaver.GetActive"],
             capture_output=True, text=True, timeout=5)
-        return "true" in out.stdout
+        return not (out.returncode == 0 and "false" in out.stdout)
     except Exception:
-        return False
+        return True
 
 
 def deliver_exact(pts_path, text, app=None, cwd=None, resets=None,
@@ -752,9 +827,15 @@ def deliver_focused(text):
         try:
             r1 = subprocess.run(["ydotool", "type", "--", text],
                                 timeout=15, check=False)
-        except (OSError, subprocess.SubprocessError) as e:
+        except subprocess.TimeoutExpired:
+            _SOCKET_LAST_ERROR[0] = "ydotool type timed out (partial?)"
+            return None
+        except (FileNotFoundError, PermissionError) as e:
             _SOCKET_LAST_ERROR[0] = f"ydotool spawn: {e!r}"
             return uinput_type(text) and "uinput-focused" or None
+        except (OSError, subprocess.SubprocessError) as e:
+            _SOCKET_LAST_ERROR[0] = f"ydotool spawn: {e!r}"
+            return None
         if r1.returncode != 0:
             _SOCKET_LAST_ERROR[0] = f"ydotool type rc={r1.returncode}"
             return None  # may have partially typed: never fall through
@@ -852,6 +933,7 @@ def save_tray_state(state_dir, seen_resets, schedules=None):
             {"pid": pid, "fire": s["fire"], "resets": s.get("resets"),
              "agent": s["agent"], "attempted": bool(s.get("attempted")),
              "thread_id": s.get("thread_id"),
+             "thread_cwd": s.get("thread_cwd"),
              "warned_at": s.get("warned_at")}
             for pid, s in (schedules or {}).items()],
     })
@@ -962,6 +1044,8 @@ def filter_visible_windows(state, agents, state_dir):
 
 def status_line(state, now=None, unwrapped_count=0, next_fire=None,
                 next_msg=None):
+    if state.get("config_corrupt"):
+        return "Config corrupt — fix config.json (last-good settings kept)"
     if not state["enabled"]:
         return "Disabled — agents will not auto-continue"
     n = state["count"]
@@ -1079,6 +1163,7 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                 "fire": float(_s["fire"]), "resets": _s.get("resets"),
                 "agent": _s["agent"], "warned": False,
                 "thread_id": _s.get("thread_id"),
+                "thread_cwd": _s.get("thread_cwd"),
                 "warned_at": _s.get("warned_at")}
         except (KeyError, TypeError, ValueError):
             continue
@@ -1195,7 +1280,12 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
             def toggled(it, _key=key, _identity=identity):
                 if syncing["on"]:
                     return
-                write_target(state_dir, _key, it.get_active())
+                try:
+                    write_target(state_dir, _key, it.get_active())
+                except ValueError as e:
+                    notify("continue-agent", str(e))
+                    refresh()
+                    return
                 if _identity:
                     try:
                         set_auto_arm(state_dir, _identity[0], _identity[1],
@@ -1344,6 +1434,7 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                 continue
             skey = _seen_key(agent)
             thread_id = None
+            thread_cwd = None
             if app == "codex-desktop":
                 # GUI process cwd is meaningless ($HOME): poll the socket
                 # for the one stopped user thread instead.
@@ -1351,10 +1442,11 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                     client = ca.CodexSocket()
                     try:
                         cands, _act, th = ca._stopped_candidates(
-                            client.call, None)
+                            client.call, None, originators=GUI_ORIGINATORS)
                         if len(cands) != 1:
                             continue
                         thread_id = cands[0]
+                        thread_cwd = th.get("cwd")
                         limits = client.call("account/rateLimits/read", None) or {}
                         prim = (limits.get("rateLimits") or {}).get("primary") or {}
                         resets = prim.get("resetsAt") or \
@@ -1380,7 +1472,8 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
             if fire < now - 30:
                 continue
             schedules[pid] = {"fire": fire, "agent": agent, "warned": False,
-                              "resets": resets, "thread_id": thread_id}
+                              "resets": resets, "thread_id": thread_id,
+                              "thread_cwd": thread_cwd}
             tray_log(state_dir,
                      f"unwrapped pid {pid} scheduled at "
                      f"{datetime.datetime.fromtimestamp(fire):%H:%M:%S}")
@@ -1440,13 +1533,14 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                         seen_resets.setdefault(skey, set()).add(resets)
                     schedules.pop(pid, None)
                     continue
+                _cwd = sched.get("thread_cwd") or agent.get("cwd")
                 if agent.get("app") == "codex":
                     _epoch = proc_start_epoch(agent.get("starttime"))
                     cur = ca.find_codex_reset(
-                        sessions_dir, agent["cwd"],
+                        sessions_dir, _cwd,
                         min_mtime=(_epoch - 5) if _epoch else None)
                 else:
-                    cur = ca.find_codex_reset(sessions_dir, agent["cwd"])
+                    cur = ca.find_codex_reset(sessions_dir, _cwd)
                 if cur is None or resets is None or abs(cur - resets) > 180:
                     tray_log(state_dir,
                              f"pid {pid}: skipped send, no longer capped "
@@ -1471,8 +1565,9 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                     sched["socket_box"] = box
                     thread = threading.Thread(
                         target=_sock_worker,
-                        args=(box, agent.get("cwd"), msg, resets,
-                              sched.get("thread_id")), daemon=True)
+                        args=(box, sched.get("thread_cwd") or agent.get("cwd"),
+                              msg, resets, sched.get("thread_id")),
+                        daemon=True)
                     sched["socket_thread"] = thread
                     thread.start()
                     continue
@@ -1663,8 +1758,12 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
                 tray_log(state_dir, f"refresh step error (continuing): {e!r}")
         state = load_state(state_dir, now)
         agents = unwrapped_agents(state)
-        poll_unwrapped(state, agents, now)
-        fire_due(state, now)
+        for step in (lambda: poll_unwrapped(state, agents, now),
+                     lambda: fire_due(state, now)):
+            try:
+                step()
+            except Exception as e:
+                tray_log(state_dir, f"refresh step error (continuing): {e!r}")
         # signature: rebuild Windows submenu only when membership/arming changes
         sig = (
             tuple(sorted((i.get("pid"), i.get("pending_fire"))
@@ -1765,14 +1864,30 @@ def execute_send_test(state_dir, pid, sessions_dir=None, focused_ok=False):
         return {"pid": pid, "message": msg, "method": None,
                 "error": "agent has no pts"}
     resets = None
+    thread_id = None
+    eff_cwd = agent.get("cwd")
     ca = _ca()
-    if ca is not None and agent.get("app") in CODEX_KINDS and agent.get("cwd"):
+    if ca is not None and agent.get("app") == "codex-desktop":
+        # GUI process cwd is meaningless: resolve its stopped thread.
+        try:
+            client = ca.CodexSocket()
+            try:
+                cands, _act, th = ca._stopped_candidates(
+                    client.call, None, originators=GUI_ORIGINATORS)
+                if len(cands) == 1:
+                    thread_id = cands[0]
+                    eff_cwd = th.get("cwd") or eff_cwd
+            finally:
+                client.close()
+        except Exception:
+            pass
+    if ca is not None and agent.get("app") in CODEX_KINDS and eff_cwd:
         resets = ca.find_codex_reset(
             sessions_dir or os.path.expanduser("~/.codex/sessions"),
-            agent["cwd"])
+            eff_cwd)
     method = deliver_exact(
-        agent["tty"], msg, app=agent.get("app"), cwd=agent.get("cwd"),
-        resets=resets, allow_early=True,
+        agent["tty"], msg, app=agent.get("app"), cwd=eff_cwd,
+        resets=resets, allow_early=True, thread_id=thread_id,
         idem_key=f"continue-agent:test:{resets}:{time.time_ns()}")
     if method is None and focused_ok and read_focused_typing(state_dir):
         method = deliver_focused(msg)

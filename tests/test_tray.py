@@ -48,8 +48,12 @@ class TrayStateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             now = time.time()
             write_instance(td, os.getpid(), now + 300, now)        # live, pending
-            write_instance(td, os.getpid() + 1, now + 600, now - 60)  # stale
-            write_instance(td, 99999999, now + 10, now)            # dead pid
+            write_instance(td, 99999999, now + 600, now - 60)      # stale+dead
+            write_instance(td, 99999998, now + 10, now)            # dead pid
+            state = ct.load_state(td, now=now)
+            self.assertEqual(state["count"], 1)
+            # alive-but-stale (post-suspend wrapper) is kept, not dropped
+            write_instance(td, os.getpid(), now + 300, now - 3600)
             state = ct.load_state(td, now=now)
             self.assertEqual(state["count"], 1)
             self.assertEqual(state["next_fire"], now + 300)
@@ -358,6 +362,32 @@ class TrayStateTests(unittest.TestCase):
             with open(p, "w") as f:
                 json.dump({"pid": 4242, "nonce": "y", "ts": 1.0}, f)
             self.assertEqual(ct.load_send_request(td)["pid"], 4242)
+
+
+    def test_load_state_malformed_instance_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = os.path.join(td, "instances")
+            os.makedirs(d)
+            with open(os.path.join(d, "bad.json"), "w") as f:
+                f.write("{not json")
+            with open(os.path.join(d, "list.json"), "w") as f:
+                json.dump([1, 2], f)
+            with open(os.path.join(d, "badts.json"), "w") as f:
+                json.dump({"pid": os.getpid(), "updated": "x"}, f)
+            state = ct.load_state(td)  # must not raise
+            self.assertEqual(state["count"], 0)
+
+    def test_focused_text_ok_layouts(self):
+        import unittest.mock as mock
+        orig = ct._focused_text_ok
+        with mock.patch.object(ct, "_layouts", return_value=["us"]):
+            self.assertIsNone(orig("keep going!"))
+        with mock.patch.object(ct, "_layouts", return_value=["hu"]):
+            self.assertIsNone(orig("continue"))
+            self.assertIsNotNone(orig("keep going!"))
+            self.assertIsNotNone(orig("yoga"))
+        with mock.patch.object(ct, "_layouts", return_value=["fr"]):
+            self.assertIsNotNone(orig("warm"))
 
     def test_deliver_no_method_available(self):
         import shutil

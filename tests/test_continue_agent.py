@@ -233,21 +233,18 @@ class ParseTests(unittest.TestCase):
     def test_send_episode_suppression_and_budget(self):
         with tempfile.TemporaryDirectory() as td:
             w = self._bare_wrapper(td)
-            self.assertTrue(w.try_consume_send(
-                "codex session file", 1_000_000, None, 1_000_100))
+            self.assertTrue(w.episode_precheck(1_000_000, None, 1_000_100))
+            w.record_send("codex session file", 1_000_000, 1_000_000)
             # same episode via session file again -> refused
-            self.assertFalse(w.try_consume_send(
-                "codex session file", 1_000_000, None, 1_000_200))
+            self.assertFalse(w.episode_precheck(1_000_000, None, 1_000_200))
             # same episode via output minute (+150s) -> refused (unified)
-            self.assertFalse(w.try_consume_send(
-                "output 'try again at'", None, 1_000_150, 1_000_300))
+            self.assertFalse(w.episode_precheck(None, 1_000_150, 1_000_300))
             # next legit window -> allowed
-            self.assertTrue(w.try_consume_send(
-                "codex session file", 2_000_000, None, 2_000_100))
+            self.assertTrue(w.episode_precheck(2_000_000, None, 2_000_100))
+            w.record_send("codex session file", 2_000_000, 2_000_000)
             # lifetime budget exhausted -> refused
             w.send_count = ca.MAX_SENDS_PER_RUN
-            self.assertFalse(w.try_consume_send(
-                "codex session file", 3_000_000, None, 3_000_100))
+            self.assertFalse(w.episode_precheck(3_000_000, None, 3_000_100))
 
     def test_output_lockout_blocks_reschedule(self):
         with tempfile.TemporaryDirectory() as td:
@@ -260,9 +257,10 @@ class ParseTests(unittest.TestCase):
             t1 = datetime.datetime.now() + datetime.timedelta(hours=2)
             w.scan_output(notice(t1))
             self.assertIsNotNone(w.pending)
-            fire, src, resets, ep = w.pending
+            fire, src, resets, ep, _fa = w.pending
             w.pending = None
-            self.assertTrue(w.try_consume_send(src, resets, ep, fire))
+            self.assertTrue(w.episode_precheck(resets, ep, fire))
+            w.record_send(src, resets, ep)
             # new minute, different episode, but lockout active -> no send
             w.scan_output(notice(t1 + datetime.timedelta(hours=1)))
             self.assertIsNone(w.pending)
@@ -463,6 +461,28 @@ class ParseTests(unittest.TestCase):
         self.assertIsNone(ca.parse_try_again(quoted, require_context=True,
                                              app="codex"))
 
+
+    def test_corrupt_config_keeps_last_good(self):
+        import io
+        import types
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.json")
+            with open(cfg_path, "w") as f:
+                json.dump({"apps": {"codex": {"enabled": False}}}, f)
+            args = types.SimpleNamespace(
+                min_delay_seconds=180, max_delay_seconds=600,
+                no_notify=True, no_session_file=False, sessions_dir=td,
+                control_file=os.path.join(td, "enabled"),
+                no_control_file=False, message=None)
+            w = ca.Wrapper(args)
+            w.log_f = io.StringIO()
+            w.app_kind = "codex"
+            self.assertTrue(ca.app_enabled(w._read_cfg(), "codex") is False)
+            with open(cfg_path, "w") as f:
+                f.write("{not json")
+            # corrupt: last-good (codex disabled) retained, not defaults
+            self.assertFalse(ca.app_enabled(w._read_cfg(), "codex"))
+
     def test_output_redraw_does_not_double_fire(self):
         import io
         import types
@@ -475,10 +495,13 @@ class ParseTests(unittest.TestCase):
                 no_control_file=False)
             w = ca.Wrapper(args)
             w.log_f = io.StringIO()
-            w.scan_output("You've hit your usage limit. try again at 11:14 PM.")
+            when = (datetime.datetime.now()
+                    + datetime.timedelta(hours=2)).strftime("%-I:%M %p")
+            w.scan_output(
+                f"You've hit your usage limit. try again at {when}.")
             first = w.pending
             self.assertIsNotNone(first)
-            w.scan_output("try again at 11:14 PM.")  # TUI redraw of same notice
+            w.scan_output(f"try again at {when}.")  # TUI redraw of same notice
             self.assertEqual(w.pending, first)
 
 
@@ -501,7 +524,8 @@ def spawn_wrapper(td, resets_at, initial_enabled=True):
     with open(control, "w") as f:
         f.write("1\n" if initial_enabled else "0\n")
     master, slave = os.openpty()
-    env = dict(os.environ, XDG_STATE_HOME=os.path.join(td, "xdg"))
+    env = dict(os.environ, HOME=td,
+               XDG_STATE_HOME=os.path.join(td, "xdg"))
     proc = subprocess.Popen(
         [sys.executable, os.path.join(ROOT, "continue-agent"),
          "--app", "codex",

@@ -224,7 +224,7 @@ session (same cwd) and sends `continue` as its initial prompt.
 python3 -m unittest discover -s tests -v
 ```
 
-52 tests: time/session parsers, 5h-only gating, no-infinite-send guarantees, delay bounds, per-app classification/config, socket-delivery logic, auto-arm/relaunch records,
+55 tests: time/session parsers, 5h-only gating, no-infinite-send guarantees, delay bounds, per-app classification/config, socket-delivery logic, auto-arm/relaunch records,
 tray state/targets/agent detection, TIOCSTI/uinput graceful failure, plus
 integration tests driving the wrapper and a fake agent through real ptys
 (auto-fire at reset, cancel-on-input, tray disable/enable, per-window and

@@ -81,14 +81,18 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
 _TRY_AGAIN_TIME_RE = re.compile(
     r"try again at (\d{1,2}:\d{2}(?:\s*[AaPp][Mm])?)", re.I)
 _RESETS_TIME_RE = re.compile(
-    r"resets?\s+(?:at\s+)?(\d{1,2}:\d{2}(?:\s*[AaPp][Mm])?)", re.I)
+    r"resets?\s*(?:at\s*)?(\d{1,2}:\d{2}(?:\s*[ap]m)?|\d{1,2}\s*[ap]m)\b",
+    re.I)
 
 
 def _parse_clock_str(s):
-    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?:\s*([AaPp][Mm]))?", s.strip())
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?(?:\s*([AaPp][Mm]))?",
+                     s.strip())
     if not m:
         return None
-    h, minute, ampm = int(m.group(1)), int(m.group(2)), m.group(3)
+    h = int(m.group(1))
+    minute = int(m.group(2) or 0)
+    ampm = m.group(3)
     if ampm:
         if ampm.lower() == "pm" and h != 12:
             h += 12
@@ -226,30 +230,45 @@ def _reset_from_lines(lines):
     Primary signal: latest task_complete error is usage_limit_exceeded
     (many real stops occur at 95-99% or with no primary snapshot).
     A task_started newer than that completion means already resumed.
-    Weekly-only caps (secondary >=100%, primary not) never trigger.
-    Returns USAGE_NORESET when stopped by the limit but no primary
-    resets_at exists in this file (caller may source it elsewhere).
+    Weekly-only caps (secondary >=100%, primary not capped) never
+    trigger. Returns USAGE_NORESET when stopped by the limit but no
+    usable primary resets_at exists in this file.
     """
     latest_error = _sentinel = object()
     primary_resets = None
     primary_capped = None
     secondary_capped = None
     post_error_capped = None  # newest primary NEWER than latest task_complete
+    stop_epoch = None
     for line in reversed(lines):
         if '"task_complete"' in line or '"task_started"' in line \
                 or '"rate_limits"' in line:
             try:
-                payload = json.loads(line).get("payload") or {}
+                obj = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
                 continue
             ptype = payload.get("type")
             if ptype == "task_started" and latest_error is _sentinel:
                 return None  # a newer turn started: session resumed
             if ptype == "task_complete" and latest_error is _sentinel:
                 latest_error = _error_info(payload.get("error"))
-            rl = payload.get("rate_limits") or {}
+                ts = obj.get("timestamp")
+                if isinstance(ts, str):
+                    try:
+                        stop_epoch = datetime.datetime.fromisoformat(
+                            ts.replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        stop_epoch = None
+            rl = payload.get("rate_limits")
+            if not isinstance(rl, dict):
+                continue
             primary = rl.get("primary")
-            if primary is not None:
+            if isinstance(primary, dict):
                 if primary_resets is None and primary.get("resets_at"):
                     primary_resets = int(primary["resets_at"])
                 if primary_capped is None:
@@ -259,7 +278,7 @@ def _reset_from_lines(lines):
                     post_error_capped = \
                         (primary.get("used_percent") or 0) >= 100
             secondary = rl.get("secondary")
-            if secondary is not None and secondary_capped is None:
+            if isinstance(secondary, dict) and secondary_capped is None:
                 secondary_capped = \
                     (secondary.get("used_percent") or 0) >= 100
             if latest_error is not _sentinel and primary_resets is not None \
@@ -272,10 +291,11 @@ def _reset_from_lines(lines):
             return None  # uncapped primary after the stop: already resumed
         if secondary_capped and not primary_capped:
             return None  # weekly stop, not the 5h window
+        if primary_resets is not None and stop_epoch is not None \
+                and primary_resets < stop_epoch:
+            return USAGE_NORESET  # stale reset predates the stop itself
         return primary_resets if primary_resets is not None else USAGE_NORESET
-    if primary_capped:
-        return primary_resets
-    return None
+    return primary_resets if primary_capped else None
 
 
 def _latest_primary_resets(lines):
@@ -381,6 +401,53 @@ def find_codex_reset(sessions_dir, cwd, min_mtime=None):
     return result
 
 
+def _claude_still_limited(cwd):
+    """True unless the newest Claude transcript entry for cwd shows the
+    session already moved past the limit error (native auto-resume).
+    No transcript found -> True (cannot verify; fail open for output)."""
+    projects = os.path.expanduser("~/.claude/projects")
+    try:
+        files = sorted(
+            glob.glob(os.path.join(projects, "*", "*.jsonl")),
+            key=_mtime, reverse=True)[:30]
+    except OSError:
+        return True
+    for path in files:
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 262144))
+                lines = f.read().decode("utf-8", "ignore").splitlines()
+        except OSError:
+            continue
+        entries = []
+        for line in reversed(lines):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                entries.append(obj)
+            if len(entries) >= 5:
+                break
+        if not entries:
+            continue
+        if any(str(e.get("cwd") or "") == cwd for e in entries[:1]):
+            pass
+        # newest entry decides only for a file belonging to this cwd:
+        # check cwd on the newest entry that carries it
+        file_cwd = next((e.get("cwd") for e in entries if e.get("cwd")), None)
+        if file_cwd is not None and file_cwd != cwd:
+            continue
+        newest = entries[0]
+        blob = json.dumps(newest)[:4000].lower()
+        if newest.get("isApiErrorMessage") or "session limit" in blob \
+                or "usage limit" in blob:
+            return True
+        return False  # newest entry is past the limit error: resumed
+    return True
+
+
 def _last_stop_kind(path):
     """codex_error_info of the latest task_complete in a rollout file."""
     try:
@@ -402,21 +469,41 @@ def _last_stop_kind(path):
     return None
 
 
-def _stopped_candidates(call, cwd, thread_id=None):
+def _stopped_candidates(call, cwd, thread_id=None, originators=None):
     """(candidates, saw_active, thread_or_None) for stopped user threads.
 
-    cwd=None matches any cwd (Codex GUI). Raises RpcError on server
-    errors; transport exceptions propagate to caller classification.
+    cwd=None matches any cwd (Codex GUI). originators, when given,
+    restricts to threads whose originator is in the set (GUI threads).
+    Per-thread RpcErrors during a scan are skipped (one bad thread must
+    not hide the candidate); transport errors propagate to the caller.
     """
-    ids = [thread_id] if thread_id else         ((call("thread/loaded/list", {}) or {}).get("data") or [])
+    if thread_id:
+        ids = [thread_id]
+    else:
+        ids = []
+        cursor = None
+        for _page in range(10):
+            params = {"cursor": cursor} if cursor else {}
+            listed = call("thread/loaded/list", params) or {}
+            ids.extend(listed.get("data") or [])
+            cursor = listed.get("nextCursor")
+            if not cursor:
+                break
     candidates = []
     saw_active = False
     found = None
     for tid in ids:
-        th = (call("thread/read", {"threadId": tid}) or {}).get("thread") or {}
+        try:
+            th = (call("thread/read", {"threadId": tid}) or {}).get("thread") or {}
+        except RpcError:
+            if thread_id:
+                raise
+            continue  # skip unreadable unrelated thread
         if cwd is not None and th.get("cwd") != cwd:
             continue
         if th.get("threadSource") != "user" or th.get("parentThreadId"):
+            continue
+        if originators is not None and th.get("originator") not in originators:
             continue
         if (th.get("status") or {}).get("type") == "active":
             saw_active = True
@@ -431,20 +518,23 @@ def _stopped_candidates(call, cwd, thread_id=None):
 
 
 def codex_socket_deliver(call, cwd, text, resets_at, allow_early=False,
-                         idem_key=None, thread_id=None):
+                         idem_key=None, thread_id=None, originators=None):
     """Start a turn on the one stopped-by-limit user thread.
 
     Returns (status, detail) with status in:
       sent          turn/start accepted
       limited       still over quota; caller may retry bounded (nothing sent)
+      retry         transient RPC failure before anything was sent;
+                    caller may retry on the limited path (never type)
       active        thread already running/resumed; do not type
       ambiguous     several candidate threads; do not type
-      unknown       RPC/transport failure mid-flow; do not type/retry blind
+      unknown       outcome unknown (e.g. turn/start timed out); do not type
       not_sent_safe nothing was sent (connect/pre-start failure or explicit
-                    rejection); caller MAY fall back to pty/tiocsti typing
+                    safe rejection); caller MAY fall back to typing
     """
     try:
-        candidates, saw_active, _th = _stopped_candidates(call, cwd, thread_id)
+        candidates, saw_active, _th = _stopped_candidates(
+            call, cwd, thread_id, originators=originators)
     except RpcError as e:
         return "unknown", repr(e)
     except Exception as e:
@@ -456,16 +546,16 @@ def codex_socket_deliver(call, cwd, text, resets_at, allow_early=False,
     tid = candidates[0]
     try:
         limits = call("account/rateLimits/read", None) or {}
-    except RpcError as e:
-        return "unknown", repr(e)
+    except RpcError:
+        return "retry", "rateLimits/read failed"
     except Exception as e:
         return "not_sent_safe", repr(e)
     if limits.get("ordinaryUsageAllowed") is not True and not allow_early:
         return "limited", limits
     try:
         th = (call("thread/read", {"threadId": tid}) or {}).get("thread") or {}
-    except RpcError as e:
-        return "unknown", repr(e)
+    except RpcError:
+        return "retry", "thread re-read failed"
     except Exception as e:
         return "not_sent_safe", repr(e)
     if (th.get("status") or {}).get("type") != "systemError":
@@ -478,9 +568,13 @@ def codex_socket_deliver(call, cwd, text, resets_at, allow_early=False,
             "input": [{"type": "text", "text": text}],
         })
     except RpcError as e:
-        return "not_sent_safe", repr(e)   # explicit rejection: nothing started
+        # Only invalid-request/params/method-not-found prove nothing started.
+        code = e.args[0].get("code") if e.args and isinstance(e.args[0], dict) else None
+        if code in (-32600, -32602, -32601):
+            return "not_sent_safe", repr(e)
+        return "unknown", repr(e)
     except Exception as e:
-        return "unknown", repr(e)         # may have been accepted; never resend
+        return "unknown", repr(e)  # may have been accepted; never resend
     if isinstance(r, dict) and ("error" in r or "code" in r):
         return "not_sent_safe", r.get("error") or r
     if not isinstance(r, dict):
@@ -599,7 +693,8 @@ class CodexSocket:
 
 
 def codex_socket_deliver_default(cwd, text, resets_at, allow_early=False,
-                                 idem_key=None, thread_id=None):
+                                 idem_key=None, thread_id=None,
+                                 originators=None):
     try:
         client = CodexSocket()
     except Exception as e:
@@ -607,7 +702,8 @@ def codex_socket_deliver_default(cwd, text, resets_at, allow_early=False,
     try:
         return codex_socket_deliver(client.call, cwd, text, resets_at,
                                     allow_early=allow_early,
-                                    idem_key=idem_key, thread_id=thread_id)
+                                    idem_key=idem_key, thread_id=thread_id,
+                                    originators=originators)
     finally:
         client.close()
 
@@ -650,6 +746,8 @@ class Wrapper:
         self._lockout_logged = False
         self.awaiting = None         # (resets_at, deadline) resume check
         self._submit_at = None       # delayed Enter after pty text (S2)
+        self._out_total = 0
+        self._out_snapshot = 0
         self._script_path = os.path.abspath(__file__)
         try:
             self._script_mtime = os.stat(self._script_path).st_mtime_ns
@@ -668,6 +766,7 @@ class Wrapper:
         self.config_path = os.path.join(
             os.path.dirname(self.control_path) or state_dir, "config.json")
         self.cli_message = getattr(args, "message", None)
+        self._cfg_cache = None  # last successfully parsed config (corrupt-safe)
         self.app_kind = None
         self.message = self.cli_message \
             or read_config_message(self.config_path) or "continue"
@@ -730,7 +829,7 @@ class Wrapper:
         """
         if self.cli_message:
             return
-        cfg = read_config(self.config_path)
+        cfg = self._read_cfg()
         msg = app_message(cfg, self.app_kind) \
             or read_config_message(self.config_path) or "continue"
         if msg != self.message:
@@ -743,7 +842,7 @@ class Wrapper:
             return
         global_on = read_enabled(self.control_path)
         armed = self._window_armed()
-        app_on = app_enabled(read_config(self.config_path), self.app_kind) \
+        app_on = app_enabled(self._read_cfg(), self.app_kind) \
             if self.app_kind else True
         now_enabled = global_on and armed and app_on
         if now_enabled == self.enabled:
@@ -759,6 +858,7 @@ class Wrapper:
             self.cancel(f"disabled via {why}")
         else:
             self.seen_resets.clear()   # allow (re)scheduling from poll
+            self.output_seen.clear()
         self.log(f"auto-continue {'enabled' if now_enabled else 'disabled'}"
                  f" ({why})")
         self.write_instance()
@@ -787,10 +887,24 @@ class Wrapper:
                 pass
 
     # -- scheduling -------------------------------------------------------------
+    def _read_cfg(self):
+        """Config with last-good fallback: a corrupt/unparsable file
+        keeps the previous settings instead of reverting to defaults
+        (which would re-enable disabled apps)."""
+        try:
+            with open(self.config_path) as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self._cfg_cache = data
+                return data
+        except (OSError, ValueError):
+            pass
+        return self._cfg_cache or {}
+
     def delay(self):
         lo, hi = self.args.min_delay_seconds, self.args.max_delay_seconds
         if self.app_kind:
-            lo, hi = app_delays(read_config(self.config_path),
+            lo, hi = app_delays(self._read_cfg(),
                                 self.app_kind, lo, hi)
         lo, hi = sorted((lo, hi))
         return random.randint(lo, hi)
@@ -816,7 +930,8 @@ class Wrapper:
             return  # exact source already pending; keep it
         when = datetime.datetime.fromtimestamp(fire_epoch)
         self.pending = (fire_epoch, source, resets,
-                        episode if episode is not None else resets)
+                        episode if episode is not None else resets,
+                        fire_epoch)  # 5th: first-attempt epoch (retry deadline)
         self.log(f"scheduled 'continue' at {when:%H:%M:%S} ({source}); "
                  f"type anything to cancel")
         self.write_instance()
@@ -852,42 +967,30 @@ class Wrapper:
         self.schedule(fire, "codex session file", force=True, resets=resets)
 
     def _still_capped(self, source, resets):
-        """Fire-time re-verification.
+        """Fire-time re-verification by source/app.
 
-        Session-file fires: newest primary reset within ±180s of the
-        scheduled one (1s jitter exists between writers). Output fires
-        for Codex: session file must still report a stopped session.
+        Codex session-file: newest primary reset within ±180s (sentinel
+        USAGE_NORESET counts as still stopped). Codex output: session
+        file must still report a stop. Claude output: newest transcript
+        entry for this cwd must still be the limit error. OpenCode
+        output: cancel once substantial new output arrived post-schedule.
         """
+        if self.app_kind in ("claude", "claude-desktop") \
+                and source.startswith("output"):
+            return _claude_still_limited(os.getcwd())
+        if self.app_kind == "opencode-cli" and source.startswith("output"):
+            return (self._out_total - self._out_snapshot) <= 8192
         if self.args.no_session_file or self.app_kind not in CODEX_KINDS:
             return True
         cur = find_codex_reset(self._sessions_dir(), os.getcwd(),
                                min_mtime=self.launch_time - 2)
         if source == "codex session file" and resets:
-            return cur is not None and abs(cur - resets) <= \
-                EPISODE_PROXIMITY_SECONDS
+            if cur == USAGE_NORESET:
+                return True
+            return isinstance(cur, int) and \
+                abs(cur - resets) <= EPISODE_PROXIMITY_SECONDS
         if source.startswith("output"):
-            return cur is not None
-        return True
-
-    def try_consume_send(self, source, resets, episode, fire_epoch):
-        """Consume the one-send allowance for this limit episode.
-
-        False if: lifetime budget exhausted, or an episode within
-        ±EPISODE_PROXIMITY_SECONDS was already sent (either source).
-        Side effects on success: record episode, arm output lockout
-        (output source) / resume check (session-file source).
-        """
-        if self.send_count >= MAX_SENDS_PER_RUN:
-            self.log("send budget exhausted for this run; "
-                     "auto-continue disabled until restart")
-            return False
-        ep = episode if episode is not None else (
-            resets if resets is not None else fire_epoch)
-        if any(abs(ep - s) <= EPISODE_PROXIMITY_SECONDS
-               for s in self.sent_episodes):
-            self.log("suppressed send: already sent for this limit episode")
-            return False
-        self.record_send(source, resets, ep)
+            return cur is not None  # includes USAGE_NORESET sentinel
         return True
 
     def record_send(self, source, resets, ep):
@@ -946,6 +1049,7 @@ class Wrapper:
             self.log("session resumed after continue", notify=False)
 
     def scan_output(self, text):
+        self._out_total += len(text)
         clean = ANSI_RE.sub("", text)
         self.buf = (self.buf + clean)[-8192:]
         if not self.enabled:
@@ -974,13 +1078,16 @@ class Wrapper:
             # Cross-check: session file must agree this is the live stop.
             cur = find_codex_reset(self._sessions_dir(), os.getcwd(),
                                    min_mtime=self.launch_time - 2)
-            if cur is None or abs(cur - (minute_epoch + 59)) > 300:
+            if cur is None or (isinstance(cur, int)
+                               and abs(cur - (minute_epoch + 59)) > 300):
                 return
         # Printed minute is truncated: true reset is up to 59s into it.
         fire = minute_epoch + 59 + self.delay()
         if fire < time.time() - 10:
             return  # stale message (e.g. redraw of old scrollback)
         self.schedule(fire, "output 'try again at'", episode=minute_epoch)
+        if self.pending and self.pending[1].startswith("output"):
+            self._out_snapshot = self._out_total
 
     # -- main relay ---------------------------------------------------------------
     def run(self):
@@ -999,7 +1106,7 @@ class Wrapper:
         if not self.no_control:
             self.enabled = read_enabled(self.control_path) \
                 and self._window_armed() \
-                and app_enabled(read_config(self.config_path), self.app_kind)
+                and app_enabled(self._read_cfg(), self.app_kind)
         self.write_instance()
         master, slave = os.openpty()
         self.master = master
@@ -1122,7 +1229,8 @@ class Wrapper:
                                  notify=False)
                     self.write_instance()
                 if self.pending and time.time() >= self.pending[0]:
-                    fire, src, resets, episode = self.pending
+                    fire, src, resets, episode, first_attempt = \
+                        (list(self.pending) + [self.pending[0]])[:5]
                     self.pending = None
                     self.fired.add(round(fire))
                     if not self._still_capped(src, resets):
@@ -1147,11 +1255,11 @@ class Wrapper:
                                      f"app-server socket (thread {detail})")
                             self.write_instance()
                             continue
-                        if status == "limited":
-                            deadline = resets + 3600
+                        if status in ("limited", "retry"):
+                            deadline = first_attempt + 3600
                             if time.time() + 60 <= deadline:
                                 self.pending = (time.time() + 60, src,
-                                                resets, episode)
+                                                resets, episode, first_attempt)
                                 self.log("codex still limited; retrying "
                                          "socket send in 60s (bounded)",
                                          notify=False)
