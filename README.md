@@ -28,7 +28,7 @@ Codex CLI 0.180.0, Claude Code 2.1.358.
 |---|---|
 | Claude Code native auto-continue (≥2.1.234) | Already covers Claude (2.1.358 installed). Codex has no equivalent — open feature request. |
 | `wtype` (virtual-keyboard protocol) | Dead: Mutter doesn't implement `zwp_virtual_keyboard_v1` ("Compositor does not support the virtual keyboard protocol"). |
-| `ydotool`/`dotool` (uinput) | Works, but types into the *focused* window. GNOME offers no usable window targeting (Shell `Eval` returns `(false, '')`, no wlr-foreign-toplevel) → wrong-window hazard, needs daemon+udev setup. |
+| `ydotool`/`dotool` (uinput) | Works, but types into the *focused* window. GNOME offers no usable window targeting (Shell `Eval` returns `(false, '')`, no wlr-foreign-toplevel) → wrong-window hazard, needs daemon+udev setup. Built-in uinput verified end-to-end against LibreOffice Writer (focus-detect → type → AT-SPI read-back). |
 | `xdotool`/XTest | X11 only; Ptyxis is native Wayland, invisible to XWayland. |
 | TIOCSTI injection into `/dev/pts/N` | `dev.tty.legacy_tiocsti=0` (verified). Re-enabling needs root sysctl = global security downgrade. |
 | tmux + `at` + `send-keys` (sderev.com note; several GitHub projects) | Sound approach, but agent must start inside tmux (not installed here) and you lose your normal terminal. |
