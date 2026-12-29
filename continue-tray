@@ -1110,9 +1110,6 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
     menu.append(Gtk.SeparatorMenuItem())
     toggle = Gtk.CheckMenuItem(label="Enabled")
     menu.append(toggle)
-    focused_check = Gtk.CheckMenuItem(
-        label="Focused typing fallback (opt-in)")
-    menu.append(focused_check)
     message_item = Gtk.MenuItem(label="Message…")
     menu.append(message_item)
     apps_item = Gtk.MenuItem(label="Apps")
@@ -1229,19 +1226,6 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
     for app, chk in apps_checks.items():
         chk.connect("toggled", make_app_toggled(app))
 
-    def on_focused(item, *_):
-        if syncing["on"]:
-            return
-        try:
-            set_focused_typing(state_dir, item.get_active())
-        except ValueError as e:
-            notify("continue-agent", str(e))
-            refresh()
-            return
-        tray_log(state_dir, "focused typing "
-                 f"{'enabled' if item.get_active() else 'disabled'}")
-        refresh()
-
     def on_about(*_):
         dlg = Gtk.AboutDialog()
         dlg.set_program_name("quota-continue")
@@ -1256,7 +1240,6 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
         dlg.run()
         dlg.destroy()
 
-    focused_check.connect("toggled", on_focused)
     toggle.connect("toggled", on_toggle)
     message_item.connect("activate", on_message)
     about_item.connect("activate", on_about)
@@ -1772,7 +1755,6 @@ def run_gui(state_dir, min_delay=180, max_delay=600, sessions_dir=None,
             syncing["on"] = False
         syncing["on"] = True
         toggle.set_active(state["enabled"])
-        focused_check.set_active(state.get("focused_typing", False))
         # All apps listed with their enabled state, so disabled apps can
         # be re-activated right from the menu (click to toggle).
         for app, chk in apps_checks.items():

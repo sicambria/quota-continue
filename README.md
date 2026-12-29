@@ -133,8 +133,8 @@ Top-bar icon shows state: `emblem-ok` + next-fire time label when enabled,
        EPERMs for non-ancestor processes: ptrace-relation to the pts
        owner is required, so only the agent's own shell can inject);
     3. focused-window typing (`ydotool`/built-in uinput) **only if
-       opted in** via config `"focused_typing": true` (tray menu
-       checkbox / `--focused-typing`): every focused send requires a
+       opted in** via config `"focused_typing": true`
+       (`./continue-tray --focused-typing`): every focused send requires a
        fresh 10-60s-old focus warning (deferred +30s otherwise) and is
        refused while the session is locked.
     If no path works it logs/notifies a failure instead of typing
