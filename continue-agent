@@ -1,0 +1,1106 @@
+#!/usr/bin/env python3
+"""Launch an interactive agent in a pty; auto-type `continue` at quota reset.
+
+Why a pty wrapper instead of Wayland keystroke injection:
+GNOME/Mutter has no virtual-keyboard protocol (wtype dead), no window
+targeting (Shell Eval disabled, no wlr-foreign-toplevel), and TIOCSTI is
+disabled (dev.tty.legacy_tiocsti=0). Synthetic keys (ydotool/uinput) land in
+the *focused* window — wrong-window hazard. Writing to our own pty master
+needs no compositor cooperation and no focus.
+
+Detection, in precedence order:
+1. Codex session files (~/.codex/sessions/**/rollout-*.jsonl): exact
+   rate_limits resets_at epoch (matched by session cwd, touched after
+   this wrapper launched). Only the PRIMARY (5-hour) window counts.
+2. Terminal output text: "try again at H:MM AM/PM" preceded within 300
+   chars by "usage limit" (minute precision, so 59s is added — the real
+   reset can be up to 59s into that minute).
+
+A scheduled fire is RE-VERIFIED at fire time: for session-file source the
+newest primary window must still be capped at the same resets_at, else
+the send is skipped (user already resumed / window already rolled).
+
+No infinite sends, even if the session does not resume:
+- one send per limit episode (session resets_at / output minute, unified
+  across sources by ±180s proximity);
+- after an output-triggered send, output-triggered sends lock out for 1h
+  (cleared early when the session file shows uncapped);
+- hard budget: at most MAX_SENDS_PER_RUN sends per wrapper run;
+- 180s after a session-file send we check once: still capped -> notify
+  "not retrying", never auto-resend for that episode.
+
+Fire time = reset + random delay, default uniform 180-600s (3-10 min),
+so the agent never resumes the instant the window rolls over.
+Any keypress from you while a fire is pending cancels it.
+
+The message sent is configurable: --message beats the tray config file
+(<state-dir>/config.json {"message": ...}), which beats the default
+"continue". Config changes are picked up live (set them from the tray).
+
+Apps are configurable individually in config.json under "apps":
+  codex | claude | opencode-cli | opencode-desktop
+each optionally {"enabled": bool, "message": str,
+"min_delay_seconds": int, "max_delay_seconds": int}.
+Per-app enabled=false stops scheduling for that app; per-app message/delays
+override the global ones. CLI --message still wins over everything.
+
+Tray control (see continue-tray): a control file
+(~/.local/state/continue-agent/enabled, "1"/"0") gates all scheduling,
+and targets.json can disarm individual windows by wrapper pid.
+Each wrapper publishes instances/<pid>.json for the tray to aggregate.
+"""
+import argparse
+import base64
+import datetime
+import fcntl
+import glob
+import json
+import os
+import random
+import re
+import select
+import selectors
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+MAX_SENDS_PER_RUN = 200
+EPISODE_PROXIMITY_SECONDS = 180
+OUTPUT_LOCKOUT_SECONDS = 3600
+RESUME_CHECK_SECONDS = 180
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
+TRY_AGAIN_RE = re.compile(
+    r"try again at (\d{1,2}):(\d{2})(?:\s*([AaPp][Mm]))?", re.I)
+
+
+def parse_try_again(text, now=None, require_context=False):
+    """Last 'try again at H:MM [AM/PM]' in text -> (h24, minute) or None.
+
+    With require_context, only matches preceded within 300 chars by
+    "usage limit" count (avoids stray quoted phrases triggering a send).
+    """
+    now = now or datetime.datetime.now()
+    matches = list(TRY_AGAIN_RE.finditer(text))
+    if require_context:
+        matches = [m for m in matches
+                   if "usage limit" in text[max(0, m.start() - 300):
+                                            m.start()].lower()]
+    if not matches:
+        return None
+    h, m, ampm = matches[-1].groups()
+    h, m = int(h), int(m)
+    if ampm:
+        if ampm.lower() == "pm" and h != 12:
+            h += 12
+        elif ampm.lower() == "am" and h == 12:
+            h = 0
+    if h > 23 or m > 59:
+        return None
+    return h, m
+
+
+def clock_to_epoch(h, m, s=0, now=None):
+    """Epoch for today h:m:s; rolls to tomorrow if >60s in the past."""
+    now = now or datetime.datetime.now()
+    cand = now.replace(hour=h, minute=m, second=s, microsecond=0)
+    if cand.timestamp() < now.timestamp() - 60:
+        cand += datetime.timedelta(days=1)
+    return cand.timestamp()
+
+
+def default_state_dir():
+    return os.path.join(
+        os.environ.get("XDG_STATE_HOME",
+                       os.path.expanduser("~/.local/state")),
+        "continue-agent")
+
+
+def read_enabled(path):
+    """Control file: '1'/'0' (also true/false/enabled/disabled). Missing = on."""
+    try:
+        with open(path) as f:
+            return f.read().strip().lower() in ("1", "true", "enabled", "yes")
+    except OSError:
+        return True
+
+
+APPS = ("codex", "claude", "opencode-cli", "opencode-desktop")
+
+
+def classify_app(argv0):
+    """App kind for a wrapped command base name."""
+    base = os.path.basename(argv0 or "").lower()
+    if base.startswith("codex"):
+        return "codex"
+    if base.startswith("claude"):
+        return "claude"
+    if base.startswith("opencode"):
+        return "opencode-cli"
+    return base or "unknown"
+
+
+def read_config(config_path):
+    try:
+        with open(config_path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def app_config(cfg, app):
+    apps = cfg.get("apps") if isinstance(cfg, dict) else None
+    entry = apps.get(app) if isinstance(apps, dict) else None
+    return entry if isinstance(entry, dict) else {}
+
+
+def app_enabled(cfg, app):
+    return bool(app_config(cfg, app).get("enabled", True))
+
+
+def app_message(cfg, app):
+    msg = app_config(cfg, app).get("message")
+    return msg.strip() if isinstance(msg, str) and msg.strip() else None
+
+
+def app_delays(cfg, app, lo, hi):
+    entry = app_config(cfg, app)
+    if isinstance(entry.get("min_delay_seconds"), int):
+        lo = entry["min_delay_seconds"]
+    if isinstance(entry.get("max_delay_seconds"), int):
+        hi = entry["max_delay_seconds"]
+    return lo, hi
+
+
+def read_config_message(config_path):
+    """Global message from config.json {"message": ...}; None if unset."""
+    msg = read_config(config_path).get("message")
+    return msg.strip() if isinstance(msg, str) and msg.strip() else None
+
+
+def _error_info(err):
+    if isinstance(err, dict):
+        return err.get("codex_error_info") or err.get("code")
+    return err if isinstance(err, str) else None
+
+
+def _reset_from_lines(lines):
+    """resets_at if this session stopped at the 5h usage limit, else None.
+
+    Primary signal: latest task_complete error is usage_limit_exceeded
+    (many real stops occur at 95-99% or with no primary snapshot).
+    Fallback: newest real primary rate_limits at >=100%. A newer
+    non-limit task_complete or uncapped primary decides 'not stopped'.
+    """
+    latest_error = _sentinel = object()
+    primary_resets = None
+    primary_capped = None
+    post_error_capped = None  # newest primary NEWER than latest task_complete
+    for line in reversed(lines):
+        if '"task_complete"' in line or '"rate_limits"' in line:
+            try:
+                payload = json.loads(line).get("payload") or {}
+            except ValueError:
+                continue
+            if payload.get("type") == "task_complete" \
+                    and latest_error is _sentinel:
+                latest_error = _error_info(payload.get("error"))
+            rl = payload.get("rate_limits") or {}
+            primary = rl.get("primary")
+            if primary is not None:
+                if primary_resets is None and primary.get("resets_at"):
+                    primary_resets = int(primary["resets_at"])
+                if primary_capped is None:
+                    primary_capped = \
+                        (primary.get("used_percent") or 0) >= 100
+                if latest_error is _sentinel and post_error_capped is None:
+                    post_error_capped = \
+                        (primary.get("used_percent") or 0) >= 100
+            if latest_error is not _sentinel and primary_resets is not None:
+                break
+    if latest_error is not _sentinel:
+        if latest_error != "usage_limit_exceeded":
+            return None  # latest turn ended otherwise: not stopped by limit
+        if post_error_capped is False:
+            return None  # uncapped primary after the stop: already resumed
+        return primary_resets
+    return primary_resets if primary_capped else None
+
+
+def record_launch(state_dir, argv, cwd):
+    """Persist wrapped launch (argv+cwd) for tray relaunch after restart."""
+    path = os.path.join(state_dir, "launches.json")
+    try:
+        with open(path) as f:
+            launches = json.load(f)
+        if not isinstance(launches, list):
+            launches = []
+    except (OSError, ValueError):
+        launches = []
+    launches.append({"argv": list(argv), "cwd": cwd, "ts": time.time()})
+    launches = launches[-20:]
+    os.makedirs(state_dir, exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}.{random.randrange(1 << 30)}"
+    with open(tmp, "w") as f:
+        json.dump(launches, f)
+    os.replace(tmp, path)
+
+
+def proc_starttime(pid):
+    """Start time token (field 22 of /proc/<pid>/stat) for pid+starttime keys."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+        return stat[stat.rfind(")") + 2:].split()[19]
+    except (OSError, IndexError):
+        return "0"
+
+
+def _mtime(p):
+    try:
+        return os.path.getmtime(p)
+    except OSError:
+        return 0.0
+
+
+def find_codex_reset(sessions_dir, cwd, min_mtime=None):
+    """Exact 5h-window resets_at epoch from the newest matching user rollout.
+
+    Skips subagent files, then STOPS at the newest file matching cwd
+    (no fall-through to older capped sessions). Optional min_mtime is
+    the wrapper-launch binding. Returns epoch or None.
+    """
+    pat = os.path.join(sessions_dir, "**", "rollout-*.jsonl")
+    files = sorted(glob.glob(pat, recursive=True),
+                   key=_mtime, reverse=True)[:20]
+    for path in files:
+        if min_mtime is not None and _mtime(path) < min_mtime:
+            continue
+        try:
+            with open(path, "rb") as f:
+                head = f.readline().decode("utf-8", "ignore")
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 1048576))
+                tail = f.read().decode("utf-8", "ignore")
+        except OSError:
+            continue
+        meta = {}
+        try:
+            meta = json.loads(head).get("payload") or {}
+        except (ValueError, AttributeError):
+            pass
+        if meta.get("thread_source") not in (None, "user"):
+            continue  # subagent thread: never the wrapped user session
+        meta_cwd = meta.get("cwd")
+        if meta_cwd and meta_cwd != cwd:
+            continue
+        return _reset_from_lines(tail.splitlines())
+
+
+def _last_stop_kind(path):
+    """codex_error_info of the latest task_complete in a rollout file."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 1048576))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if '"task_complete"' not in line:
+            continue
+        try:
+            payload = json.loads(line).get("payload") or {}
+        except ValueError:
+            continue
+        if payload.get("type") == "task_complete":
+            return _error_info(payload.get("error"))
+    return None
+
+
+def codex_socket_deliver(call, cwd, text, resets_at, allow_early=False,
+                         idem_key=None):
+    """Start a turn on the one stopped-by-limit user thread for cwd.
+
+    call(method, params) -> result dict or error dict.
+    Returns (status, detail): sent | retry-later | resumed |
+    none | ambiguous | error. Never guesses among multiple candidates.
+    """
+    try:
+        listed = call("thread/loaded/list", {}) or {}
+        ids = listed.get("data") or []
+    except Exception as e:  # transport errors surface as status, not crash
+        return "error", repr(e)
+    candidates = []
+    for tid in ids:
+        try:
+            th = (call("thread/read", {"threadId": tid}) or {}).get("thread") or {}
+        except Exception:
+            continue
+        if th.get("cwd") != cwd or th.get("threadSource") != "user" \
+                or th.get("parentThreadId"):
+            continue
+        if (th.get("status") or {}).get("type") != "systemError":
+            continue
+        if _last_stop_kind(th.get("path") or "") != "usage_limit_exceeded":
+            continue
+        candidates.append(tid)
+    if not candidates:
+        return "none", None
+    if len(candidates) > 1:
+        return "ambiguous", candidates
+    tid = candidates[0]
+    try:
+        limits = call("account/rateLimits/read", None) or {}
+    except Exception as e:
+        return "error", repr(e)
+    if limits.get("ordinaryUsageAllowed") is not True and not allow_early:
+        return "retry-later", limits
+    try:
+        th = (call("thread/read", {"threadId": tid}) or {}).get("thread") or {}
+    except Exception as e:
+        return "error", repr(e)
+    if (th.get("status") or {}).get("type") != "systemError":
+        return "resumed", tid
+    try:
+        r = call("turn/start", {
+            "threadId": tid,
+            "clientUserMessageId": idem_key or f"continue-agent:{resets_at}",
+            "input": [{"type": "text", "text": text}],
+        })
+    except Exception as e:
+        return "error", repr(e)
+    if isinstance(r, dict) and ("error" in r or "code" in r):
+        return "error", r.get("error") or r
+    return "sent", tid
+
+
+class CodexSocket:
+    """Minimal WebSocket-over-unix-socket client for the Codex app-server."""
+
+    def __init__(self, path=None, timeout=8):
+        self.path = path or os.path.expanduser(
+            "~/.codex/app-server-control/app-server-control.sock")
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(timeout)
+        self._id = 0
+        self._connect()
+
+    def _connect(self):
+        self.sock.connect(os.path.realpath(self.path))
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((
+            "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(1)
+            if not chunk:
+                raise EOFError("app-server handshake closed")
+            buf += chunk
+        if b"101" not in buf.split(b"\r\n")[0]:
+            raise EOFError(f"app-server handshake refused: {buf[:80]!r}")
+        self.call("initialize",
+                  {"clientInfo": {"name": "continue-agent", "version": "1"}})
+        self._send({"method": "initialized"})
+
+    def _read_exact(self, n):
+        out = b""
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                raise EOFError("app-server closed")
+            out += chunk
+        return out
+
+    def _send(self, obj, opcode=1):
+        data = json.dumps(obj).encode() if opcode == 1 else obj
+        mask = os.urandom(4)
+        n = len(data)
+        if n < 126:
+            header = bytes([0x80 | opcode, 0x80 | n])
+        elif n < 65536:
+            header = bytes([0x80 | opcode, 0x80 | 126]) + struct.pack(">H", n)
+        else:
+            header = bytes([0x80 | opcode, 0x80 | 127]) + struct.pack(">Q", n)
+        self.sock.sendall(header + mask +
+                          bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def _recv(self):
+        buf = b""
+        while True:
+            b0, b1 = self._read_exact(2)
+            n = b1 & 127
+            if n == 126:
+                n = struct.unpack(">H", self._read_exact(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read_exact(8))[0]
+            payload = self._read_exact(n)
+            if b0 & 15 == 9:  # ping -> pong
+                self._send(payload, 10)
+                continue
+            if b0 & 15 == 8:
+                raise EOFError("app-server closed the connection")
+            buf += payload
+            if b0 & 0x80:
+                return json.loads(buf)
+
+    def call(self, method, params):
+        self._id += 1
+        my_id = self._id
+        self._send({"id": my_id, "method": method, "params": params})
+        while True:
+            r = self._recv()
+            if r.get("id") == my_id and "method" not in r:
+                return r.get("result", r.get("error"))
+
+    def close(self):
+        try:
+            self._send(b"", 8)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+def codex_socket_deliver_default(cwd, text, resets_at, allow_early=False,
+                                 idem_key=None):
+    try:
+        client = CodexSocket()
+    except Exception as e:
+        return "error", f"connect: {e!r}"
+    try:
+        return codex_socket_deliver(client.call, cwd, text, resets_at,
+                                    allow_early=allow_early,
+                                    idem_key=idem_key)
+    finally:
+        client.close()
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(fd, view)
+        except BlockingIOError:
+            select.select([], [fd], [], 1)
+            continue
+        if n <= 0:
+            raise OSError("short write")
+        view = view[n:]
+
+
+_TERMINAL_REPLY_RE = re.compile(
+    rb"\x1b\[I|\x1b\[O|\x1b\[[0-9;]*R|\x1b\[[0-9;?]*c"
+    rb"|\x1b\[[0-9;?]*\$[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def is_user_keystroke(data):
+    """True if input chunk contains real keystrokes (not terminal replies
+    such as focus-in/out ESC[I/O or cursor/DA reports, which Codex's
+    focus reporting generates and must not cancel a pending send)."""
+    return bool(_TERMINAL_REPLY_RE.sub(b"", data))
+
+
+class Wrapper:
+    def __init__(self, args):
+        self.args = args
+        self.pending = None          # (fire_epoch, source, resets, episode)
+        self.fired = set()           # rounded fire epochs already sent
+        self.seen_resets = set()     # session-file resets_at already handled
+        self.output_seen = set()     # output minute-epochs already handled
+        self.sent_episodes = []      # episode epochs already sent (once each)
+        self.send_count = 0
+        self.output_lockout_until = 0.0
+        self._lockout_logged = False
+        self.awaiting = None         # (resets_at, deadline) resume check
+        self._submit_at = None       # delayed Enter after pty text (S2)
+        self._script_path = os.path.abspath(__file__)
+        try:
+            self._script_mtime = os.stat(self._script_path).st_mtime_ns
+        except OSError:
+            self._script_mtime = 0
+        self._update_notified = False
+        self.buf = ""
+        self.log_f = None
+        self.enabled = True
+        self.cmd_label = ""
+        self.child_pid = None
+        self.launch_time = time.time()
+        state_dir = default_state_dir()
+        self.control_path = getattr(args, "control_file", None) \
+            or os.path.join(state_dir, "enabled")
+        self.config_path = os.path.join(
+            os.path.dirname(self.control_path) or state_dir, "config.json")
+        self.cli_message = getattr(args, "message", None)
+        self.app_kind = None
+        self.message = self.cli_message \
+            or read_config_message(self.config_path) or "continue"
+        self.no_control = bool(getattr(args, "no_control_file", False))
+        inst_dir = os.path.join(os.path.dirname(self.control_path)
+                                or state_dir, "instances")
+        self.instance_path = os.path.join(inst_dir, f"{os.getpid()}.json") \
+            if not self.no_control else None
+
+    # -- logging / notification -------------------------------------------------
+    def write_instance(self):
+        if not self.instance_path:
+            return
+        try:
+            tty_name = os.ttyname(0)
+        except OSError:
+            tty_name = ""
+        data = {
+            "pid": os.getpid(),
+            "starttime": proc_starttime(os.getpid()),
+            "cwd": os.getcwd(),
+            "child_pid": self.child_pid,
+            "app": self.app_kind,
+            "message": self.message,
+            "cmd": self.cmd_label,
+            "tty": tty_name,
+            "enabled": self.enabled,
+            "pending_fire": self.pending[0] if self.pending else None,
+            "pending_source": self.pending[1] if self.pending else None,
+            "updated": time.time(),
+        }
+        try:
+            os.makedirs(os.path.dirname(self.instance_path), exist_ok=True)
+            tmp = f"{self.instance_path}.tmp{os.getpid()}.{random.randrange(1 << 30)}"
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, self.instance_path)
+        except OSError:
+            pass
+
+    def _window_armed(self):
+        """Per-window selection: targets.json {"pid:starttime": bool}
+        (legacy plain "pid" keys still honored)."""
+        path = os.path.join(os.path.dirname(self.control_path)
+                            or default_state_dir(), "targets.json")
+        try:
+            with open(path) as f:
+                targets = json.load(f)
+        except (OSError, ValueError):
+            return True
+        key = f"{os.getpid()}:{proc_starttime(os.getpid())}"
+        if key in targets:
+            return bool(targets[key])
+        return bool(targets.get(str(os.getpid()), True))
+
+    def refresh_message(self):
+        """Re-read tray config message unless --message was given on CLI.
+
+        Priority: per-app message > global config message > 'continue'.
+        """
+        if self.cli_message:
+            return
+        cfg = read_config(self.config_path)
+        msg = app_message(cfg, self.app_kind) \
+            or read_config_message(self.config_path) or "continue"
+        if msg != self.message:
+            self.message = msg
+            self.log(f"continue message changed to {msg!r} (config file)")
+
+    def refresh_enabled(self):
+        """Effective = global on AND window armed AND app enabled (tray)."""
+        if self.no_control:
+            return
+        global_on = read_enabled(self.control_path)
+        armed = self._window_armed()
+        app_on = app_enabled(read_config(self.config_path), self.app_kind) \
+            if self.app_kind else True
+        now_enabled = global_on and armed and app_on
+        if now_enabled == self.enabled:
+            return
+        self.enabled = now_enabled
+        if not global_on:
+            why = "tray global toggle"
+        elif not app_on:
+            why = f"tray app toggle ({self.app_kind})"
+        else:
+            why = "tray window selection"
+        if not now_enabled:
+            self.cancel(f"disabled via {why}")
+        else:
+            self.seen_resets.clear()   # allow (re)scheduling from poll
+        self.log(f"auto-continue {'enabled' if now_enabled else 'disabled'}"
+                 f" ({why})")
+        self.write_instance()
+
+    def _sessions_dir(self):
+        return self.args.sessions_dir or \
+            os.path.expanduser("~/.codex/sessions")
+
+    def log(self, msg, notify=True):
+        line = f"{datetime.datetime.now().isoformat(timespec='seconds')} {msg}"
+        try:
+            if self.log_f is None:
+                state = os.path.join(default_state_dir(),
+                                     "continue-agent.log")
+                os.makedirs(os.path.dirname(state), exist_ok=True)
+                self.log_f = open(state, "a", buffering=1)
+            self.log_f.write(line + "\n")
+        except OSError:
+            pass
+        if notify and not self.args.no_notify and shutil.which("notify-send"):
+            try:
+                subprocess.Popen(
+                    ["notify-send", "continue-agent", msg],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+    # -- scheduling -------------------------------------------------------------
+    def delay(self):
+        lo, hi = self.args.min_delay_seconds, self.args.max_delay_seconds
+        if self.app_kind:
+            lo, hi = app_delays(read_config(self.config_path),
+                                self.app_kind, lo, hi)
+        lo, hi = sorted((lo, hi))
+        return random.randint(lo, hi)
+
+    def schedule(self, fire_epoch, source, force=False, resets=None,
+                 episode=None):
+        if not self.enabled:
+            return
+        if source.startswith("output") \
+                and time.time() < self.output_lockout_until:
+            if not self._lockout_logged:
+                self._lockout_logged = True
+                self.log("suppressed output-triggered schedule: lockout "
+                         "after previous send (no infinite continue)")
+            return
+        key = round(fire_epoch)
+        if key in self.fired:
+            return
+        if self.pending and round(self.pending[0]) == key:
+            return
+        if self.pending and not force \
+                and self.pending[1] == "codex session file":
+            return  # exact source already pending; keep it
+        when = datetime.datetime.fromtimestamp(fire_epoch)
+        self.pending = (fire_epoch, source, resets,
+                        episode if episode is not None else resets)
+        self.log(f"scheduled 'continue' at {when:%H:%M:%S} ({source}); "
+                 f"type anything to cancel")
+        self.write_instance()
+
+    def cancel(self, why):
+        if self.pending:
+            self.log(f"cancelled pending fire ({why})")
+            self.pending = None
+            self.write_instance()
+
+    def poll_sessions(self):
+        if self.args.no_session_file or not self.enabled:
+            return
+        if self.app_kind in ("claude", "opencode-cli", "opencode-desktop"):
+            return  # Codex session files must never trigger other apps
+        sessions_dir = self.args.sessions_dir or \
+            os.path.expanduser("~/.codex/sessions")
+        if not os.path.isdir(sessions_dir):
+            return
+        resets = find_codex_reset(sessions_dir, os.getcwd(),
+                                  min_mtime=self.launch_time - 2)
+        if not resets or any(abs(resets - s) <= EPISODE_PROXIMITY_SECONDS
+                             for s in self.seen_resets):
+            return
+        self.seen_resets.add(resets)
+        now = time.time()
+        if resets < now - 86400:
+            return  # ancient capped file, not this session's live limit
+        fire = resets + self.delay()
+        if fire < now:
+            fire = now + 5  # reset passed but still capped: send promptly
+        # Exact epoch always wins over a minute-precision pending fire.
+        self.schedule(fire, "codex session file", force=True, resets=resets)
+
+    def _still_capped(self, source, resets):
+        """Fire-time re-verification.
+
+        Session-file fires: newest primary reset within ±180s of the
+        scheduled one (1s jitter exists between writers). Output fires
+        for Codex: session file must still report a stopped session.
+        """
+        if self.args.no_session_file or self.app_kind != "codex":
+            return True
+        cur = find_codex_reset(self._sessions_dir(), os.getcwd(),
+                               min_mtime=self.launch_time - 2)
+        if source == "codex session file" and resets:
+            return cur is not None and abs(cur - resets) <= \
+                EPISODE_PROXIMITY_SECONDS
+        if source.startswith("output"):
+            return cur is not None
+        return True
+
+    def try_consume_send(self, source, resets, episode, fire_epoch):
+        """Consume the one-send allowance for this limit episode.
+
+        False if: lifetime budget exhausted, or an episode within
+        ±EPISODE_PROXIMITY_SECONDS was already sent (either source).
+        Side effects on success: record episode, arm output lockout
+        (output source) / resume check (session-file source).
+        """
+        if self.send_count >= MAX_SENDS_PER_RUN:
+            self.log("send budget exhausted for this run; "
+                     "auto-continue disabled until restart")
+            return False
+        ep = episode if episode is not None else (
+            resets if resets is not None else fire_epoch)
+        if any(abs(ep - s) <= EPISODE_PROXIMITY_SECONDS
+               for s in self.sent_episodes):
+            self.log("suppressed send: already sent for this limit episode")
+            return False
+        self.record_send(source, resets, ep)
+        return True
+
+    def record_send(self, source, resets, ep):
+        self.sent_episodes.append(ep)
+        self.send_count += 1
+        if source.startswith("output"):
+            self.output_lockout_until = time.time() + OUTPUT_LOCKOUT_SECONDS
+            self._lockout_logged = False
+        if source == "codex session file" and resets:
+            self.awaiting = (resets, time.time() + RESUME_CHECK_SECONDS)
+
+    def episode_precheck(self, resets, episode, fire_epoch):
+        """True if a send may proceed (budget + episode not yet sent)."""
+        if self.send_count >= MAX_SENDS_PER_RUN:
+            return False
+        ep = episode if episode is not None else (
+            resets if resets is not None else fire_epoch)
+        return not any(abs(ep - s) <= EPISODE_PROXIMITY_SECONDS
+                       for s in self.sent_episodes)
+
+    def check_script_updated(self):
+        """Notify once when the on-disk script changes (repo updated).
+
+        The running wrapper keeps the old code (re-exec would drop the
+        pty); the tray auto-restarts on change. Restart this wrapper
+        at a safe moment to pick up the new version.
+        """
+        if self._update_notified:
+            return False
+        try:
+            mtime = os.stat(self._script_path).st_mtime_ns
+        except OSError:
+            return False
+        if mtime == self._script_mtime:
+            return False
+        self._script_mtime = mtime
+        self._update_notified = True
+        self.log("continue-agent updated on disk; restart this wrapper "
+                 "to apply (running session unaffected)", notify=True)
+        return True
+
+    def check_awaiting_resume(self):
+        """One-shot post-send check; never triggers a resend."""
+        if not self.awaiting or time.time() < self.awaiting[1]:
+            return
+        resets, _ = self.awaiting
+        self.awaiting = None
+        if self.args.no_session_file:
+            return
+        cur = find_codex_reset(self._sessions_dir(), os.getcwd(),
+                               min_mtime=self.launch_time - 2)
+        if cur == resets:
+            self.log("continue sent but session still stopped by 5h limit "
+                     "— not retrying; manual check needed")
+        else:
+            self.log("session resumed after continue", notify=False)
+
+    def scan_output(self, text):
+        clean = ANSI_RE.sub("", text)
+        self.buf = (self.buf + clean)[-8192:]
+        if not self.enabled:
+            return
+        hit = parse_try_again(self.buf, require_context=True)
+        if not hit:
+            return
+        # Today at h:m. A minute >120s past is stale/replayed scrollback:
+        # rolling it +24h scheduled sends a day out. Only roll when the
+        # next occurrence is within 5h (legit after-midnight resets).
+        now_dt = datetime.datetime.now()
+        cand = now_dt.replace(hour=hit[0], minute=hit[1], second=0,
+                              microsecond=0)
+        minute_epoch = cand.timestamp()
+        if minute_epoch in self.output_seen:
+            return  # same notice redrawn; don't draw a second random delay
+        self.output_seen.add(minute_epoch)
+        self.buf = ""  # consumed: don't re-detect the same notice
+        now_ts = time.time()
+        if minute_epoch < now_ts - 120:
+            minute_epoch += 86400
+            if minute_epoch - now_ts > 5 * 3600:
+                return  # stale replay, not a live stop
+        if self.app_kind == "codex" and not self.args.no_session_file:
+            # Cross-check: session file must agree this is the live stop.
+            cur = find_codex_reset(self._sessions_dir(), os.getcwd(),
+                                   min_mtime=self.launch_time - 2)
+            if cur is None or abs(cur - (minute_epoch + 59)) > 300:
+                return
+        # Printed minute is truncated: true reset is up to 59s into it.
+        fire = minute_epoch + 59 + self.delay()
+        if fire < time.time() - 10:
+            return  # stale message (e.g. redraw of old scrollback)
+        self.schedule(fire, "output 'try again at'", episode=minute_epoch)
+
+    # -- main relay ---------------------------------------------------------------
+    def run(self):
+        argv = self.args.cmd
+        if not argv:
+            self.args.parser_error("no command given after --")
+        self.cmd_label = " ".join(argv)[:120]
+        self.app_kind = classify_app(argv[0])
+        try:
+            record_launch(os.path.dirname(self.control_path)
+                          or default_state_dir(), argv, os.getcwd())
+        except OSError:
+            pass
+        self.refresh_message()
+        if not self.no_control:
+            self.enabled = read_enabled(self.control_path) \
+                and self._window_armed() \
+                and app_enabled(read_config(self.config_path), self.app_kind)
+        self.write_instance()
+        master, slave = os.openpty()
+        self.master = master
+        child = subprocess.Popen(
+            argv, stdin=slave, stdout=slave, stderr=slave,
+            start_new_session=True,
+            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        self.child_pid = child.pid
+        os.close(slave)
+
+        def sync_winsize():
+            try:
+                packed = fcntl.ioctl(sys.stdout.fileno(),
+                                     termios.TIOCGWINSZ, b"\0" * 8)
+                fcntl.ioctl(master, termios.TIOCSWINSZ, packed)
+            except OSError:
+                pass
+
+        sync_winsize()
+        signal.signal(signal.SIGWINCH, lambda *_: sync_winsize())
+
+        in_fd = sys.stdin.fileno()
+        raw = sys.stdin.isatty()
+        old_term = termios.tcgetattr(in_fd) if raw else None
+        if raw:
+            tty.setraw(in_fd)
+        if self.args.at:
+            h, m, s, has_sec = self.args.at
+            base = clock_to_epoch(h, m, s)
+            # HH:MM is a truncated minute like the printed notice; HH:MM:SS exact.
+            fire = base + (0 if has_sec else 59) + self.delay()
+            self.schedule(fire, "--at clock time")
+        try:
+            sel = selectors.DefaultSelector()
+            sel.register(master, selectors.EVENT_READ, "out")
+            try:
+                sel.register(in_fd, selectors.EVENT_READ, "in")
+            except (OSError, ValueError):
+                pass  # stdin not selectable (e.g. /dev/null): no keystrokes
+            last_poll = 0.0
+            while True:
+                if child.poll() is not None:
+                    if self.pending:
+                        self.log("agent exited; dropping pending send")
+                        self.pending = None
+                    self._submit_at = None
+                    # drain remaining output briefly, then exit
+                    try:
+                        while True:
+                            r, _, _ = select.select([master], [], [], 0.1)
+                            if not r:
+                                break
+                            data = os.read(master, 65536)
+                            if not data:
+                                break
+                            write_all(sys.stdout.fileno(), data)
+                    except OSError:
+                        pass
+                    return child.returncode
+                timeout = 0.5
+                if self._submit_at:
+                    timeout = min(timeout,
+                                  max(0.01, self._submit_at - time.time()))
+                events = sel.select(timeout)
+                now = time.time()
+                for key, _ in events:
+                    if key.data == "in":
+                        data = os.read(in_fd, 65536)
+                        if not data:
+                            sel.unregister(in_fd)
+                            continue
+                        if is_user_keystroke(data):
+                            self.cancel("user input")
+                        try:
+                            write_all(master, data)
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            data = os.read(master, 65536)
+                        except OSError:
+                            data = b""
+                        if not data:
+                            sel.unregister(master)
+                            continue
+                        try:
+                            write_all(sys.stdout.fileno(), data)
+                        except OSError:
+                            pass
+                        self.scan_output(data.decode("utf-8", "ignore"))
+                if self._submit_at and time.time() >= self._submit_at:
+                    self._submit_at = None
+                    try:
+                        write_all(master, b"\r")
+                        self.log(f"sent {self.message!r} (pty)")
+                    except OSError:
+                        self.log("submit failed: agent pty closed (exited?)")
+                    self.write_instance()
+                if now - last_poll >= 2.0:
+                    last_poll = now
+                    try:
+                        self.refresh_enabled()
+                        self.refresh_message()
+                        self.poll_sessions()
+                        self.check_script_updated()
+                        self.check_awaiting_resume()
+                        if self.output_lockout_until \
+                                and self.app_kind == "codex" \
+                                and not self.args.no_session_file \
+                                and find_codex_reset(self._sessions_dir(),
+                                                     os.getcwd(),
+                                                     min_mtime=self.launch_time - 2) is None:
+                            self.output_lockout_until = 0.0  # uncapped observed
+                    except Exception as e:  # polling must never kill relay
+                        self.log(f"poll error (continuing): {e!r}",
+                                 notify=False)
+                    self.write_instance()
+                if self.pending and time.time() >= self.pending[0]:
+                    fire, src, resets, episode = self.pending
+                    self.pending = None
+                    self.fired.add(round(fire))
+                    if not self._still_capped(src, resets):
+                        self.log("skipped send: session no longer capped by "
+                                 "5h limit (resumed or window rolled)")
+                        self.write_instance()
+                        continue
+                    if not self.episode_precheck(resets, episode, fire):
+                        self.log("suppressed send: episode already sent "
+                                 "or budget exhausted")
+                        self.write_instance()
+                        continue
+                    ep = episode if episode is not None else (
+                        resets if resets is not None else fire)
+                    if src == "codex session file" \
+                            and self.app_kind == "codex":
+                        status, detail = codex_socket_deliver_default(
+                            os.getcwd(), self.message, resets,
+                            idem_key=f"continue-agent:{resets}:{int(fire) // 60}")
+                        if status == "sent":
+                            self.record_send(src, resets, ep)
+                            self.log(f"sent {self.message!r} via codex "
+                                     f"app-server socket (thread {detail})")
+                            self.write_instance()
+                            continue
+                        if status == "retry-later":
+                            deadline = resets + 3600
+                            if time.time() + 60 <= deadline:
+                                self.pending = (time.time() + 60, src,
+                                                resets, episode)
+                                self.log("codex still limited; retrying "
+                                         "socket send in 60s (bounded)")
+                                self.write_instance()
+                                continue
+                            self.log("codex still limited after retry "
+                                     "window; falling back to pty send")
+                        elif status == "resumed":
+                            self.record_send(src, resets, ep)
+                            self.log("skipped send: thread already resumed")
+                            self.write_instance()
+                            continue
+                        else:
+                            self.log(f"socket delivery unavailable "
+                                     f"({status}: {detail}); using pty")
+                    # pty fallback: text now, Enter after 300ms (Codex
+                    # treats instant text+Enter as paste + newline)
+                    self.record_send(src, resets, ep)
+                    try:
+                        write_all(master, self.message.encode())
+                    except OSError:
+                        self.log("send failed: agent pty closed (exited?)")
+                        self.write_instance()
+                        continue
+                    self._submit_at = time.time() + 0.3
+                    self.write_instance()
+        finally:
+            if old_term is not None:
+                termios.tcsetattr(in_fd, termios.TCSADRAIN, old_term)
+            if child.poll() is None:
+                child.terminate()
+            if self.instance_path:
+                try:
+                    os.unlink(self.instance_path)
+                except OSError:
+                    pass
+
+
+def parse_clock(s):
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", s)
+    if not m:
+        raise argparse.ArgumentTypeError(f"bad time {s!r}, want HH:MM[:SS]")
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), \
+        m.group(3) is not None
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="continue-agent",
+        description="Run a command in a pty and auto-type 'continue' "
+                    "when its usage limit resets.")
+    p.add_argument("--message", default=None,
+                   help="text to send at reset (default: tray config file, "
+                        "else 'continue')")
+    p.add_argument("--min-delay-seconds", type=int, default=180,
+                   help="min random delay after reset (default 180 = 3 min)")
+    p.add_argument("--max-delay-seconds", type=int, default=600,
+                   help="max random delay after reset (default 600 = 10 min)")
+    p.add_argument("--at", type=parse_clock, metavar="HH:MM",
+                   help="also fire at this clock time (printed minute)")
+    p.add_argument("--sessions-dir",
+                   help="Codex sessions dir (default ~/.codex/sessions)")
+    p.add_argument("--no-session-file", action="store_true",
+                   help="disable Codex session-file monitoring")
+    p.add_argument("--no-notify", action="store_true",
+                   help="no notify-send desktop notifications")
+    p.add_argument("--control-file",
+                   help="tray enabled/disabled file "
+                        "(default ~/.local/state/continue-agent/enabled)")
+    p.add_argument("--no-control-file", action="store_true",
+                   help="ignore tray control file; always enabled")
+    p.add_argument("cmd", nargs=argparse.REMAINDER,
+                   help="command to run after --")
+    args = p.parse_args(argv)
+    if args.cmd and args.cmd[0] == "--":
+        args.cmd = args.cmd[1:]
+    args.parser_error = p.error
+    try:
+        return Wrapper(args).run()
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+[Unit]
+Description=Continue Agent tray (auto-continue on usage-limit reset)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/git/quota-continue/continue-tray
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

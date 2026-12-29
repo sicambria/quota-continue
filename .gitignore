@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.log
+send-request.json
+send-result.json
+launches.json
+targets.json
+tray-state.json
+tray.pid
+enabled
+instances/
+config.json

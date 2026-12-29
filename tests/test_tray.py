@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Tests for continue-tray pure state logic (no display needed)."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+loader = importlib.machinery.SourceFileLoader(
+    "continue_tray", os.path.join(ROOT, "continue-tray"))
+spec = importlib.util.spec_from_loader("continue_tray", loader)
+ct = importlib.util.module_from_spec(spec)
+loader.exec_module(ct)
+
+
+def write_instance(state_dir, pid, pending_fire, updated, cmd="codex"):
+    d = os.path.join(state_dir, "instances")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, f"{pid}.json"), "w") as f:
+        json.dump({"pid": pid, "cmd": cmd, "enabled": True,
+                   "pending_fire": pending_fire,
+                   "pending_source": "codex session file",
+                   "updated": updated}, f)
+
+
+class TrayStateTests(unittest.TestCase):
+    def test_parse_enabled(self):
+        for s in ("1", "true", "Enabled\n", "YES"):
+            self.assertTrue(ct.parse_enabled(s), s)
+        for s in ("0", "false", "disabled", "", "garbage"):
+            self.assertFalse(ct.parse_enabled(s), s)
+
+    def test_missing_file_defaults_enabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertTrue(ct.read_enabled(td))
+
+    def test_write_read_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            ct.write_enabled(td, False)
+            self.assertFalse(ct.read_enabled(td))
+            ct.write_enabled(td, True)
+            self.assertTrue(ct.read_enabled(td))
+
+    def test_load_state_filters_stale_and_dead(self):
+        with tempfile.TemporaryDirectory() as td:
+            now = time.time()
+            write_instance(td, os.getpid(), now + 300, now)        # live, pending
+            write_instance(td, os.getpid() + 1, now + 600, now - 60)  # stale
+            write_instance(td, 99999999, now + 10, now)            # dead pid
+            state = ct.load_state(td, now=now)
+            self.assertEqual(state["count"], 1)
+            self.assertEqual(state["next_fire"], now + 300)
+            self.assertTrue(state["enabled"])
+
+    def test_load_state_picks_earliest_pending(self):
+        with tempfile.TemporaryDirectory() as td:
+            now = time.time()
+            write_instance(td, os.getpid(), now + 900, now, cmd="late")
+            state = ct.load_state(td, now=now)
+            self.assertEqual(state["next_cmd"], "late")
+            self.assertIn("next 'continue'", ct.status_line(state, now))
+
+    def test_status_line_disabled(self):
+        state = {"enabled": False, "count": 2, "next_fire": None}
+        self.assertIn("Disabled", ct.status_line(state))
+
+    def test_targets_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(ct.read_targets(td), {})
+            ct.write_target(td, "1234", False)
+            ct.write_target(td, "unwrapped:99", True)
+            targets = ct.read_targets(td)
+            self.assertEqual(targets, {"1234": False, "unwrapped:99": True})
+            ct.write_target(td, "1234", True)
+            self.assertTrue(ct.read_targets(td)["1234"])
+
+    def test_detect_agents_and_exclude(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc = os.path.join(td, "proc")
+            pid = 424242
+            d = os.path.join(proc, str(pid))
+            os.makedirs(d)
+            tty_nr = (136 << 8) | 6
+            with open(os.path.join(d, "stat"), "w") as f:
+                # pid comm state ppid pgrp session tty_nr ...
+                f.write(f"{pid} (codex) S 1 {pid} {pid} {tty_nr} " + "0 " * 14 + "12345 0\n")
+            with open(os.path.join(d, "cmdline"), "wb") as f:
+                f.write(b"/home/u/bin/codex\0--yolo\0")
+            os.symlink(td, os.path.join(d, "cwd"))
+            # non-agent process must be ignored
+            d2 = os.path.join(proc, "777")
+            os.makedirs(d2)
+            with open(os.path.join(d2, "stat"), "w") as f:
+                f.write(f"777 (bash) S 1 777 777 777 {tty_nr} 0\n")
+            agents = ct.detect_agents(proc)
+            self.assertEqual(len(agents), 1)
+            self.assertEqual(agents[0]["pid"], pid)
+            self.assertEqual(agents[0]["tty"], "/dev/pts/6")
+            self.assertEqual(agents[0]["cwd"], td)
+            self.assertIn("--yolo", agents[0]["cmd"])
+            self.assertEqual(ct.detect_agents(proc, exclude_pids={pid}), [])
+
+    def test_tiocsti_graceful(self):
+        # sysctl=1 is not sufficient on this kernel (EPERM without
+        # ptrace-relation/CAP_SYS_ADMIN): contract is bool, never raises.
+        master, slave = os.openpty()
+        try:
+            res = ct.tiocsti_inject(os.ttyname(slave), "continue\n")
+            self.assertIsInstance(res, bool)
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_message_config_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(ct.read_message(td), "continue")  # default
+            ct.write_message(td, "please continue the task")
+            self.assertEqual(ct.read_message(td), "please continue the task")
+            self.assertEqual(ct.load_state(td)["message"],
+                             "please continue the task")
+            with self.assertRaises(ValueError):
+                ct.write_message(td, "   ")
+
+    def test_status_line_uses_configured_message(self):
+        state = {"enabled": True, "count": 1, "message": "resume!",
+                 "next_fire": time.time() + 600}
+        self.assertIn("next 'resume!'", ct.status_line(state))
+
+    def test_send_test_unknown_pid_fails(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as td:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = ct.send_test(td, 99999999)
+            self.assertEqual(rc, 1)
+            self.assertIsNone(json.loads(buf.getvalue())["method"])
+
+    def test_key_events_mapping(self):
+        ev = ct.key_events("continue\n")
+        codes = [c for c, v in ev if v == 1]
+        self.assertEqual(codes, [46, 24, 49, 20, 23, 49, 22, 18, 28])
+        ev = ct.key_events("Go!")
+        codes = [c for c, v in ev if v == 1]
+        # G = shift+34, o = 24, ! = shift+2
+        self.assertEqual(codes, [42, 34, 24, 42, 2])
+        self.assertEqual(ct.key_events("€"), [])  # unmapped char skipped
+
+    def test_uinput_type_mocked_modern_sequence(self):
+        # Mocked: real call would type into the focused window (S1).
+        import unittest.mock as mock
+        calls = []
+
+        def fake_ioctl(fd, req, arg=0):
+            calls.append((req, arg))
+            return 0
+
+        with mock.patch("os.open", return_value=999), \
+                mock.patch("fcntl.ioctl", fake_ioctl), \
+                mock.patch("os.write", return_value=24), \
+                mock.patch("time.sleep", lambda *_: None):
+            self.assertTrue(ct.uinput_type("x"))
+        reqs = [c[0] for c in calls]
+        self.assertIn(0x405C5503, reqs)          # UI_DEV_SETUP correct nr
+        self.assertIn(0x5501, reqs)              # UI_DEV_CREATE
+        evbit = [a for r, a in calls if r == 0x40045564]
+        self.assertEqual(evbit, [1])             # plain int arg (EV_KEY)
+        self.assertTrue(all(isinstance(a, int)
+                            for r, a in calls if r != 0x405C5503))
+
+    def test_classify_app(self):
+        c = ct.classify_app
+        self.assertEqual(c("codex", "/x/bin/codex --yolo", True), "codex")
+        self.assertEqual(c("claude", "claude", True), "claude")
+        self.assertEqual(c("opencode", "opencode", True), "opencode-cli")
+        self.assertEqual(c("opencode", "/opt/opencode/opencode", False),
+                         "opencode-desktop")
+        self.assertIsNone(c("opencode", "opencode serve --service", False))
+        self.assertIsNone(c("opencode-pty", "opencode-pty daemon", False))
+        self.assertIsNone(c("opencode", "opencode --type=renderer", False))
+        self.assertIsNone(c("claude-desktop", "claude-desktop --type=zygote", False))
+        self.assertIsNone(c("bash", "bash", True))
+
+    def test_apps_config_roundtrip_and_priority(self):
+        with tempfile.TemporaryDirectory() as td:
+            summ = ct.apps_summary(ct.read_config(td))
+            self.assertEqual(sorted(summ), sorted(ct.APPS))
+            self.assertTrue(all(s["enabled"] for s in summ.values()))
+            ct.write_message(td, "global msg")
+            ct.set_app_field(td, "claude", enabled=False, message="go claude",
+                             min_delay_seconds=60, max_delay_seconds=120)
+            ct.set_app_field(td, "codex", enabled=False)
+            cfg = ct.read_config(td)
+            self.assertEqual(cfg["message"], "global msg")  # preserved
+            self.assertFalse(ct.apps_summary(cfg)["claude"]["enabled"])
+            self.assertEqual(ct.read_message(td, "claude"), "go claude")
+            self.assertEqual(ct.read_message(td, "codex"), "global msg")
+            self.assertEqual(ct.app_delays(cfg, "claude", 180, 600), [60, 120])
+            self.assertEqual(ct.app_delays(cfg, "codex", 180, 600), [180, 600])
+            ct.set_app_field(td, "claude", message=None)  # clears override
+            self.assertEqual(ct.read_message(td, "claude"), "global msg")
+            state = ct.load_state(td)
+            self.assertNotIn("off:", ct.status_line(state))  # off not shown
+            self.assertNotIn("claude", ct.visible_apps(state))
+            self.assertNotIn("codex", ct.visible_apps(state))  # disabled above
+            self.assertIn("opencode-cli", ct.visible_apps(state))
+
+    def test_detect_opencode_cli_and_desktop(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc = os.path.join(td, "proc")
+
+            def fake(pid, comm, tty_nr, cmdline):
+                d = os.path.join(proc, str(pid))
+                os.makedirs(d)
+                with open(os.path.join(d, "stat"), "w") as f:
+                    f.write(f"{pid} ({comm}) S 1 {pid} {pid} {tty_nr} " + "0 " * 14 + "12345 0\n")
+                with open(os.path.join(d, "cmdline"), "wb") as f:
+                    f.write(cmdline)
+                os.symlink(td, os.path.join(d, "cwd"))
+
+            fake(111, "opencode", (136 << 8) | 1, b"opencode\0")
+            fake(222, "opencode", 0, b"/opt/OpenCode/opencode\0")
+            fake(333, "opencode", 0, b"opencode\0serve\0--service\0")
+            fake(444, "opencode", 0, b"opencode\0--type=renderer\0")
+            agents = {a["pid"]: a for a in ct.detect_agents(proc)}
+            self.assertEqual(agents[111]["app"], "opencode-cli")
+            self.assertEqual(agents[111]["tty"], "/dev/pts/1")
+            self.assertEqual(agents[222]["app"], "opencode-desktop")
+            self.assertNotIn(333, agents)
+            self.assertNotIn(444, agents)
+
+    def test_script_signature_detects_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "continue-tray")
+            with open(p, "w") as f:
+                f.write("v1")
+            sig1 = ct.script_signature([p])
+            time.sleep(0.02)
+            with open(p, "a") as f:
+                f.write("v2-longer")
+            self.assertNotEqual(sig1, ct.script_signature([p]))
+            self.assertEqual(ct.script_signature([p + ".missing"]),
+                             ((p + ".missing", 0, 0),))
+
+    def test_tray_state_and_send_channel_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            ct.save_tray_state(td, {424242: {1700003600}})
+            self.assertEqual(ct.load_tray_state(td),
+                             {"seen_resets": {"424242": [1700003600]},
+                              "schedules": []})
+            nonce = ct.write_send_request(td, 424242)
+            req = ct.load_send_request(td)
+            self.assertEqual(req["pid"], 424242)
+            self.assertEqual(req["nonce"], nonce)
+            ct.write_send_result(td, {"nonce": nonce, "method": "tiocsti"})
+            self.assertEqual(ct.read_send_result(td)["nonce"], nonce)
+            # unknown pid: execute refuses before any delivery attempt
+            res = ct.execute_send_test(td, 99999999)
+            self.assertIsNone(res["method"])
+            self.assertIn("no agent window", res["error"])
+
+    def test_auto_arm_identity_persists(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertFalse(ct.identity_armed(td, "codex", "/work"))
+            ct.set_auto_arm(td, "codex", "/work", True)
+            self.assertTrue(ct.identity_armed(td, "codex", "/work"))
+            self.assertFalse(ct.identity_armed(td, "codex", "/other"))
+            self.assertFalse(ct.identity_armed(td, "claude", "/work"))
+            ct.set_auto_arm(td, "codex", "/work", False)
+            self.assertFalse(ct.identity_armed(td, "codex", "/work"))
+
+    def test_relaunch_command_shape(self):
+        cmd = ct.relaunch_command(
+            {"argv": ["codex", "--yolo"], "cwd": "/work"})
+        self.assertIsNotNone(cmd)
+        self.assertIn("--", cmd)
+        self.assertIn("/work", " ".join(cmd))
+        self.assertTrue(cmd[-3:] == ["--", "codex", "--yolo"]
+                        or cmd[-1] == "--yolo")
+        self.assertIsNone(ct.relaunch_command({"argv": [], "cwd": "/x"}))
+
+    def test_combined_next_and_visible_windows(self):
+        state = {
+            "enabled": True, "focused_typing": False, "message": "continue",
+            "apps": {a: {"enabled": a != "claude"} for a in ct.APPS},
+            "instances": [
+                {"pid": 1, "starttime": "10", "app": "codex",
+                 "enabled": True, "pending_fire": 5000, "message": "go"},
+                {"pid": 2, "starttime": "20", "app": "claude",
+                 "enabled": False, "pending_fire": 4000,
+                 "message": "claude-msg"},
+            ],
+            "targets": {"2:20": True},
+        }
+        scheds = [{"fire": 4500, "agent": {"app": "codex"}},
+                  {"fire": 3000, "agent": {"app": "claude"}}]
+        fire, msg = ct.combined_next(state, scheds)
+        self.assertEqual(fire, 4500)   # claude entries excluded (app off)
+        self.assertIsNone(msg)
+        agents = [
+            {"pid": 3, "starttime": "30", "app": "codex", "cwd": "/w"},
+            {"pid": 4, "starttime": "40", "app": "opencode-cli",
+             "cwd": "/w"},
+            {"pid": 5, "starttime": "50", "app": "claude", "cwd": "/w"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            wrapped, unwrapped = ct.filter_visible_windows(
+                state, agents, td)
+        self.assertEqual([i["pid"] for i in wrapped], [1])  # claude inst hidden (off+disabled)
+        self.assertEqual([a["pid"] for a in unwrapped], [3])  # codex only; opencode unarmed+unschedulable hidden
+
+    def test_about_constants_public_repo(self):
+        self.assertEqual(ct.REPO_URL,
+                         "https://github.com/sicambria/quota-continue")
+        self.assertRegex(ct.VERSION, r"^\d+\.\d+\.\d+$")
+
+    def test_deliver_no_method_available(self):
+        import shutil
+        if shutil.which("ydotool") or os.access("/dev/uinput", os.W_OK):
+            self.skipTest("a focused-window method exists on this host; "
+                          "refusing to fire real keystrokes in tests")
+        self.assertIsNone(ct.deliver_to_window("/dev/pts/nonexistent", "x"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
