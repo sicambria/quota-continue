@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Pre-push hook: always run the full test suite before pushing.
+# Activate once per clone:  git config core.hooksPath .githooks
+set -euo pipefail
+echo "pre-push: running full test suite..."
+python3 -m unittest discover -s tests
+echo "pre-push: tests passed"

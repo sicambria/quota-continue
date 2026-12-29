@@ -235,3 +235,9 @@ against GNOME's StatusNotifierWatcher
 ## License
 
 GPLv3 — see [LICENSE](LICENSE).
+
+Enable the pre-push test hook in your clone:
+
+```bash
+git config core.hooksPath .githooks
+```
