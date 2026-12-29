@@ -215,3 +215,7 @@ integration tests driving the wrapper and a fake agent through real ptys
 per-app disarm/arm). Stdlib only, no dependencies. Tray GUI validated live
 against GNOME's StatusNotifierWatcher
 (`/org/ayatana/NotificationItem/continue_agent_tray`).
+
+## License
+
+GPLv3 — see [LICENSE](LICENSE).
