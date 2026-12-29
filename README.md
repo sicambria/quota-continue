@@ -136,6 +136,9 @@ Top-bar icon shows state: `emblem-ok` + next-fire time label when enabled,
     listed (OpenCode Desktop excepted: GUI, focused paths only).
     Wrapped mode (pty) is unaffected by all of this — it remains the
     primary delivery path, with the socket used first for Codex.
+    Codex GUI shares the Codex app-server socket (exact-thread delivery);
+    Claude GUI/OpenCode Desktop deliver via focused typing when opted in
+    (their embedded CLIs also have native auto-continue upstream).
 
 The tray also **auto-restarts itself** whenever `continue-tray` or
 `continue-agent` changes on disk (syntax-checked, deferred while a send
