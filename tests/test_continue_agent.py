@@ -346,7 +346,7 @@ class ParseTests(unittest.TestCase):
             # still limited -> retry-later, nothing started
             st, _ = ca.codex_socket_deliver(fake_call, td, "continue",
                                             1700003600)
-            self.assertEqual(st, "retry-later")
+            self.assertEqual(st, "limited")
             self.assertEqual(started, [])
             # allowed (explicit test) -> sent exactly once, no overrides
             st, detail = ca.codex_socket_deliver(
@@ -355,10 +355,36 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(detail, "t-user")
             self.assertEqual(len(started), 1)
             self.assertEqual(started[0]["clientUserMessageId"],
-                             "continue-agent:1700003600")
+                             "continue-agent:t-user:1700003600")
             self.assertNotIn("model", started[0])
             self.assertEqual(started[0]["input"],
                              [{"type": "text", "text": "continue"}])
+            # active thread -> "active", no turn/start called
+            threads["t-user"]["status"] = {"type": "active"}
+            started.clear()
+            st, _ = ca.codex_socket_deliver(fake_call, td, "continue",
+                                            1700003600, allow_early=True)
+            self.assertEqual(st, "active")
+            self.assertEqual(started, [])
+            threads["t-user"]["status"] = {"type": "systemError"}
+
+            def boom_call(method, params):
+                if method == "turn/start":
+                    raise TimeoutError("deadline")
+                return fake_call(method, params)
+
+            st, _ = ca.codex_socket_deliver(boom_call, td, "continue",
+                                            1700003600, allow_early=True)
+            self.assertEqual(st, "unknown")  # may have been accepted: no retry
+
+            def rpc_call(method, params):
+                if method == "turn/start":
+                    raise ca.RpcError({"code": -32600, "message": "bad"})
+                return fake_call(method, params)
+
+            st, _ = ca.codex_socket_deliver(rpc_call, td, "continue",
+                                            1700003600, allow_early=True)
+            self.assertEqual(st, "not_sent_safe")  # explicit rejection only
 
     def test_terminal_reply_filter_and_app_gate(self):
         self.assertFalse(ca.is_user_keystroke(b"\x1b[I"))
@@ -386,6 +412,56 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(len(data), 20)
             self.assertEqual(data[-1]["argv"], ["codex", "24"])
             self.assertEqual(data[-1]["cwd"], "/work")
+
+
+    def test_weekly_and_task_started_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            sess = os.path.join(td, "sessions")
+            d = os.path.join(sess, "2026", "12", "29")
+            # weekly capped, primary fine, usage error -> not 5h trigger
+            make_rollout(d, td, 1700003600, used=20.0, sec_used=100.0,
+                         task_error="usage_limit_exceeded")
+            self.assertIsNone(ca.find_codex_reset(sess, td))
+            # usage stop, then a newer task_started (resumed) -> not stopped
+            make_rollout(d, td, 1700003600, used=100.0,
+                         task_error="usage_limit_exceeded")
+            path = os.path.join(
+                d, "rollout-2026-12-29T00-00-00-deadbeef.jsonl")
+            with open(path, "a") as f:
+                f.write(json.dumps({"type": "event_msg", "payload": {
+                    "type": "task_started"}}) + "\n")
+            self.assertIsNone(ca.find_codex_reset(sess, td))
+
+    def test_usage_noreset_borrows_older_resets(self):
+        with tempfile.TemporaryDirectory() as td:
+            sess = os.path.join(td, "sessions")
+            d = os.path.join(sess, "2026", "12", "29")
+            older = make_rollout(d, td, 1700003600, used=100.0)
+            old = time.time() - 100
+            os.utime(older, (old, old))
+            # newest: stopped by usage limit but primary has no resets_at
+            newest = os.path.join(
+                d, "rollout-2026-12-29T01-00-00-newest.jsonl")
+            with open(newest, "w") as f:
+                f.write(json.dumps({"type": "session_meta", "payload": {
+                    "cwd": td, "thread_source": "user"}}) + "\n")
+                f.write(json.dumps({"type": "event_msg", "payload": {
+                    "rate_limits": {"primary": {"used_percent": 97.0},
+                                    "secondary": None}}}) + "\n")
+                f.write(json.dumps({"type": "event_msg", "payload": {
+                    "type": "task_complete",
+                    "error": {"codex_error_info":
+                              "usage_limit_exceeded"}}}) + "\n")
+            self.assertEqual(ca.find_codex_reset(sess, td), 1700003600)
+
+    def test_claude_notice_pattern_and_tail_rule(self):
+        hit = ca.parse_try_again(
+            "You've hit your session limit · resets 3:45pm",
+            require_context=True, app="claude")
+        self.assertEqual(hit, (15, 45))
+        quoted = ("usage limit try again at 11:14 PM\n" + "x" * 600)
+        self.assertIsNone(ca.parse_try_again(quoted, require_context=True,
+                                             app="codex"))
 
     def test_output_redraw_does_not_double_fire(self):
         import io
@@ -428,6 +504,7 @@ def spawn_wrapper(td, resets_at, initial_enabled=True):
     env = dict(os.environ, XDG_STATE_HOME=os.path.join(td, "xdg"))
     proc = subprocess.Popen(
         [sys.executable, os.path.join(ROOT, "continue-agent"),
+         "--app", "codex",
          "--sessions-dir", sess, "--control-file", control,
          "--min-delay-seconds", "1", "--max-delay-seconds", "2",
          "--no-notify", "--", sys.executable, fake],

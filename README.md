@@ -48,16 +48,19 @@ writing "continue" to it works in a background tab on any Wayland compositor.
    Codex writes the exact `resets_at` epoch there — e.g. the session capped
    today has `resets_at` epoch — the printed "try again at 11:14 PM"
    notice is that epoch truncated to the minute.
-2. **Terminal output (fallback):** ANSI-stripped output is scanned for
-   `try again at H:MM AM/PM` preceded within 300 chars by "usage limit".
-   The printed minute is truncated (true reset up to 59s into it), so fire
+2. **Terminal output (fallback):** ANSI-stripped output is scanned per app
+   (Codex: "try again at H:MM", Claude: "session limit ... resets H:MM")
+   with "limit" nearby and the notice at the tail of recent output. The
+   printed minute is truncated (true reset up to 59s into it), so fire
    time = minute + 59s + random delay.
 
-A send happens **only if the session is still stopped by the 5-hour limit at
-fire time**: session-file fires are re-verified against the newest primary
-window (manual resume or an already-rolled window skips the send), and any
-keypress in a wrapped terminal cancels a pending fire. `--at` and tray
-`--send-test` are explicit manual overrides.
+For Codex, a send happens **only if the session is still stopped by the
+5-hour limit at fire time**: fires are re-verified against the newest
+primary window (manual resume or an already-rolled window skips the send;
+socket outcomes active/ambiguous/unknown never fall through to typing),
+and any keypress in a wrapped terminal cancels a pending fire. Other apps
+have no session-file re-verification (cancel-on-type + notice shape only).
+`--at` and tray `--send-test` are explicit manual overrides.
 
 **No infinite continue**, even if the session doesn't resume after a send:
 exactly one send per limit episode (unified across detection sources),
@@ -121,8 +124,9 @@ Top-bar icon shows state: `emblem-ok` + next-fire time label when enabled,
     from that agent's Codex session file (cwd-matched, same random delay)
     and delivers at fire time by, in order:
     1. **Codex app-server socket** (`~/.codex/app-server-control/…sock`,
-       `turn/start` on the exact stopped thread, idempotent
-       `clientUserMessageId`, bounded 60s retries while
+       `turn/start` on the exact stopped thread, stable
+       `clientUserMessageId` per thread+reset (server dedupe is not
+       relied on for safety), bounded 60s retries while
        `ordinaryUsageAllowed=false`) — exact, no focus/root/sysctl;
     2. TIOCSTI into the agent's pts (exact window; needs
        `dev.tty.legacy_tiocsti=1` — and on kernel 7.0 here it *still*
@@ -130,15 +134,19 @@ Top-bar icon shows state: `emblem-ok` + next-fire time label when enabled,
        owner is required, so only the agent's own shell can inject);
     3. focused-window typing (`ydotool`/built-in uinput) **only if
        opted in** via config `"focused_typing": true` (tray menu
-       checkbox / `--focused-typing`), with a 30s focus warning.
+       checkbox / `--focused-typing`): every focused send requires a
+       fresh 10-60s-old focus warning (deferred +30s otherwise) and is
+       refused while the session is locked.
     If no path works it logs/notifies a failure instead of typing
     somewhere random. Agents with no pts (daemons/helpers) are not
     listed (OpenCode Desktop excepted: GUI, focused paths only).
     Wrapped mode (pty) is unaffected by all of this — it remains the
     primary delivery path, with the socket used first for Codex.
-    Codex GUI shares the Codex app-server socket (exact-thread delivery);
-    Claude GUI/OpenCode Desktop deliver via focused typing when opted in
-    (their embedded CLIs also have native auto-continue upstream).
+    Codex GUI shares the Codex app-server socket (exact-thread delivery,
+    scheduled automatically like Codex CLI). Claude GUI/OpenCode Desktop
+    have no automatic schedule source: they deliver only via explicit
+    `--send-test` with focused typing opted in (their embedded CLIs also
+    have native auto-continue upstream).
 
 The tray also **auto-restarts itself** whenever `continue-tray` or
 `continue-agent` changes on disk (syntax-checked, deferred while a send
@@ -150,7 +158,8 @@ Headless control also works: `./continue-tray --state` (JSON: enabled,
 message, targets, wrapped instances, unwrapped agents, next fire), `--enable`,
 `--disable`, `--message TEXT`, and `--send-test PID` (deliver the configured
 message to one agent window right now; prints the method used —
-`tiocsti`, `ydotool-focused`, or `null` with exit code 1).
+`codex-socket`, `tiocsti`, `ydotool-focused`, `uinput-focused`, or
+`null`/`limited`/`active` with exit code 1).
 
 Autostart (systemd user service — starts at login, restarts on crash,
 and the tray live-restarts itself on repo updates):
@@ -181,7 +190,7 @@ Notes:
   except via the tray's unwrapped mode above or the fallback below.
 - Cancel-on-type: any keypress while a fire is pending cancels it (the keypress
   still reaches the agent). This prevents double-`continue` if you resume by hand.
-- Repeated limits re-arm automatically (5h primary and weekly secondary).
+- Repeated 5h limits re-arm automatically (weekly-only caps don't trigger).
 - Keep the machine awake; after a suspend the wall-clock fire happens on wake.
 
 ## Fallback: agent already running in a window
@@ -194,13 +203,16 @@ import glob,json,os
 fs=sorted(glob.glob(os.path.expanduser("~/.codex/sessions/**/rollout-*.jsonl"),recursive=True),key=os.path.getmtime,reverse=True)
 for p in fs:
     for line in open(p):
-        rl=(json.loads(line).get("payload") or {}).get("rate_limits") or {}
+        pl=json.loads(line).get("payload") or {}
+        if (pl.get("cwd") or os.getcwd()) != os.getcwd(): break
+        rl=pl.get("rate_limits") or {}
         prim=rl.get("primary") or {}
         if (prim.get("used_percent") or 0)>=100 and prim.get("resets_at"):
             print(prim["resets_at"]); raise SystemExit
 ')
-d=$((180 + RANDOM % 421)); echo "resuming in $((r + d - $(date +%s)))s"
-sleep $((r + d - $(date +%s))); codex resume --last "continue"
+d=$((180 + RANDOM % 421)); s=$((r + d - $(date +%s))); [ $s -lt 5 ] && s=5
+echo "resuming in ${s}s"
+sleep $s; codex resume --last "continue"
 ```
 
 This waits until `resets_at` + random 3–10 min, then reopens the last Codex
@@ -212,7 +224,7 @@ session (same cwd) and sends `continue` as its initial prompt.
 python3 -m unittest discover -s tests -v
 ```
 
-45 tests: time/session parsers, 5h-only gating, no-infinite-send guarantees, delay bounds, per-app classification/config, socket-delivery logic, auto-arm/relaunch records,
+52 tests: time/session parsers, 5h-only gating, no-infinite-send guarantees, delay bounds, per-app classification/config, socket-delivery logic, auto-arm/relaunch records,
 tray state/targets/agent detection, TIOCSTI/uinput graceful failure, plus
 integration tests driving the wrapper and a fake agent through real ptys
 (auto-fire at reset, cancel-on-input, tray disable/enable, per-window and

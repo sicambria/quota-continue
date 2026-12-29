@@ -303,8 +303,10 @@ class TrayStateTests(unittest.TestCase):
                 {"pid": 2, "starttime": "20", "app": "claude",
                  "enabled": False, "pending_fire": 4000,
                  "message": "claude-msg"},
+                {"pid": 9, "starttime": "90", "app": "codex",
+                 "enabled": False, "pending_fire": None, "message": "go"},
             ],
-            "targets": {"2:20": True},
+            "targets": {"2:20": True, "9:90": False},
         }
         scheds = [{"fire": 4500, "agent": {"app": "codex"}},
                   {"fire": 3000, "agent": {"app": "claude"}}]
@@ -324,7 +326,8 @@ class TrayStateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             wrapped, unwrapped = ct.filter_visible_windows(
                 state, agents, td)
-        self.assertEqual([i["pid"] for i in wrapped], [1])  # claude inst hidden (off+disabled)
+        # claude inst hidden (app off); disarmed codex inst still listed (M9)
+        self.assertEqual([i["pid"] for i in wrapped], [1, 9])
         # codex + codex-desktop schedulable shown; opencode unarmed hidden;
         # claude GUI here is app-off in this fixture's apps map -> hidden
         self.assertEqual([a["pid"] for a in unwrapped], [3, 6])
@@ -333,6 +336,28 @@ class TrayStateTests(unittest.TestCase):
         self.assertEqual(ct.REPO_URL,
                          "https://github.com/sicambria/quota-continue")
         self.assertRegex(ct.VERSION, r"^\d+\.\d+\.\d+$")
+
+
+    def test_descendants_exclusion(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc = os.path.join(td, "proc")
+            def kid(pid, children):
+                d = os.path.join(proc, str(pid), "task", str(pid))
+                os.makedirs(d)
+                with open(os.path.join(d, "children"), "w") as f:
+                    f.write(" ".join(str(c) for c in children))
+            kid(100, [200]); kid(200, [300]); kid(300, [])
+            self.assertEqual(ct._descendants({100}, proc), {200, 300})
+
+    def test_load_send_request_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "send-request.json")
+            with open(p, "w") as f:
+                json.dump({"pid": "nope", "nonce": "x"}, f)
+            self.assertIsNone(ct.load_send_request(td))
+            with open(p, "w") as f:
+                json.dump({"pid": 4242, "nonce": "y", "ts": 1.0}, f)
+            self.assertEqual(ct.load_send_request(td)["pid"], 4242)
 
     def test_deliver_no_method_available(self):
         import shutil
