@@ -160,6 +160,7 @@ def read_enabled(path):
 APPS = ("codex", "codex-desktop", "claude", "claude-desktop",
         "opencode-cli", "opencode-desktop")
 CODEX_KINDS = ("codex", "codex-desktop")
+GUI_ORIGINATORS = ("Codex Desktop", "codex_work_desktop")
 
 
 def classify_app(argv0):
@@ -202,6 +203,20 @@ def app_message(cfg, app):
     return msg.strip() if isinstance(msg, str) and msg.strip() else None
 
 
+def clamp_delay_bounds(lo, hi, lo_set=False, hi_set=False):
+    """Ordered non-negative bounds; a one-sided bound (e.g. only
+    --min-delay-seconds 900) clamps the other side to it instead of
+    swapping into 600-900 (L1). Both-set inverted bounds swap."""
+    lo, hi = max(0, lo), max(0, hi)  # negative delays fire before reset
+    if lo_set and not hi_set and lo > hi:
+        hi = lo
+    elif hi_set and not lo_set and hi < lo:
+        lo = hi
+    elif hi < lo:
+        lo, hi = hi, lo
+    return lo, hi
+
+
 def app_delays(cfg, app, lo, hi):
     entry = app_config(cfg, app)
     lo_set = type(entry.get("min_delay_seconds")) is int
@@ -210,14 +225,7 @@ def app_delays(cfg, app, lo, hi):
         lo = entry["min_delay_seconds"]
     if hi_set:
         hi = entry["max_delay_seconds"]
-    lo, hi = max(0, lo), max(0, hi)  # negative delays fire before reset
-    if lo_set and not hi_set and lo > hi:
-        hi = lo  # app min alone (900) must not become 600-900 via swap
-    elif hi_set and not lo_set and hi < lo:
-        lo = hi
-    elif hi < lo:
-        lo, hi = hi, lo
-    return lo, hi
+    return clamp_delay_bounds(lo, hi, lo_set, hi_set)
 
 
 def read_config_message(config_path):
@@ -233,6 +241,42 @@ def _error_info(err):
 
 
 USAGE_NORESET = "__usage_noreset__"
+
+
+def _epoch_or_none(v):
+    """int epoch from an int/float/numeric-string field; None otherwise.
+    A future Codex format change (e.g. ISO-string resets_at) must never
+    raise out of the parser and kill the wrapper + live agent (H3)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        try:
+            return int(v)  # NaN raises ValueError, inf OverflowError
+        except (ValueError, OverflowError):
+            return None
+    if isinstance(v, str):
+        try:
+            return int(v.strip())
+        except ValueError:
+            try:
+                return int(float(v.strip()))
+            except (ValueError, OverflowError):
+                return None
+    return None
+
+
+def _percent_capped(v):
+    """True if a used_percent field is numeric and >= 100 (H3)."""
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, (int, float)):
+        return v >= 100
+    if isinstance(v, str):
+        try:
+            return float(v.strip()) >= 100
+        except ValueError:
+            return False
+    return False
 
 
 def _reset_from_lines(lines):
@@ -281,17 +325,17 @@ def _reset_from_lines(lines):
             primary = rl.get("primary")
             if isinstance(primary, dict):
                 if primary_resets is None and primary.get("resets_at"):
-                    primary_resets = int(primary["resets_at"])
+                    primary_resets = _epoch_or_none(primary["resets_at"])
                 if primary_capped is None:
-                    primary_capped = \
-                        (primary.get("used_percent") or 0) >= 100
+                    primary_capped = _percent_capped(
+                        primary.get("used_percent"))
                 if latest_error is _sentinel and post_error_capped is None:
-                    post_error_capped = \
-                        (primary.get("used_percent") or 0) >= 100
+                    post_error_capped = _percent_capped(
+                        primary.get("used_percent"))
             secondary = rl.get("secondary")
             if isinstance(secondary, dict) and secondary_capped is None:
-                secondary_capped = \
-                    (secondary.get("used_percent") or 0) >= 100
+                secondary_capped = _percent_capped(
+                    secondary.get("used_percent"))
             if latest_error is not _sentinel and primary_resets is not None \
                     and secondary_capped is not None:
                 break
@@ -332,10 +376,9 @@ def _latest_primary_resets(lines):
             continue
         primary = rl.get("primary")
         if isinstance(primary, dict) and primary.get("resets_at"):
-            try:
-                return int(primary["resets_at"])
-            except (TypeError, ValueError):
-                continue
+            got = _epoch_or_none(primary["resets_at"])
+            if got is not None:
+                return got
     return None
 
 
@@ -346,9 +389,19 @@ def record_launch(state_dir, argv, cwd, wrapper_argv=None):
     lose each other's entries (atomic replace alone prevents tears,
     not lost updates)."""
     path = os.path.join(state_dir, "launches.json")
-    os.makedirs(state_dir, exist_ok=True)
+    # S3: launches.json stores full argv (may include secrets passed as
+    # flags); keep the state dir/files private regardless of umask.
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    # B3: chmod ONLY our own default state dir: record_launch receives
+    # dirname(control_path), which may be $HOME or a shared dir for a
+    # custom --control-file; locking that out would be destructive.
+    if os.path.abspath(state_dir) == os.path.abspath(default_state_dir()):
+        try:
+            os.chmod(state_dir, 0o700)
+        except OSError:
+            pass
     lock_fd = os.open(os.path.join(state_dir, ".launches.lock"),
-                      os.O_RDWR | os.O_CREAT, 0o644)
+                      os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:
@@ -362,7 +415,8 @@ def record_launch(state_dir, argv, cwd, wrapper_argv=None):
                          "wrapper_argv": list(wrapper_argv or [])})
         launches = launches[-20:]
         tmp = f"{path}.tmp{os.getpid()}.{random.randrange(1 << 30)}"
-        with open(tmp, "w") as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                               0o600), "w") as f:
             json.dump(launches, f)
         os.replace(tmp, path)
     finally:
@@ -390,8 +444,8 @@ def _mtime(p):
         return 0.0
 
 
-def find_codex_reset(sessions_dir, cwd, min_mtime=None):
-    """Exact 5h-window resets_at epoch from the newest matching user rollout.
+def _codex_matching_rollouts(sessions_dir, cwd, min_mtime=None):
+    """[(path, tail_text)] newest first for user rollouts in cwd.
 
     Pool is the newest 200 files; cwd+user-thread filtering happens
     BEFORE the cutoff (subagent files flood the pool otherwise), then
@@ -405,12 +459,12 @@ def find_codex_reset(sessions_dir, cwd, min_mtime=None):
     for path in pool:
         if min_mtime is not None and _mtime(path) < min_mtime:
             continue
+        # Header-first (S2): parse session_meta and apply every filter
+        # BEFORE reading the up-to-1MiB tail, so non-matching files cost
+        # one line instead of a megabyte read on the tray GTK thread.
         try:
             with open(path, "rb") as f:
                 head = f.readline().decode("utf-8", "ignore")
-                f.seek(0, os.SEEK_END)
-                f.seek(max(0, f.tell() - 1048576))
-                tail = f.read().decode("utf-8", "ignore")
         except OSError:
             continue
         try:
@@ -425,9 +479,22 @@ def find_codex_reset(sessions_dir, cwd, min_mtime=None):
             continue  # headless exec run, not the interactive TUI session
         if meta.get("cwd") and meta.get("cwd") != cwd:
             continue
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 1048576))
+                tail = f.read().decode("utf-8", "ignore")
+        except OSError:
+            continue
         candidates.append((path, tail))
         if len(candidates) >= 20:
             break
+    return candidates
+
+
+def find_codex_reset(sessions_dir, cwd, min_mtime=None):
+    """Exact 5h-window resets_at epoch from the newest matching user rollout."""
+    candidates = _codex_matching_rollouts(sessions_dir, cwd, min_mtime)
     if not candidates:
         return None
     result = _reset_from_lines(candidates[0][1].splitlines())
@@ -453,6 +520,90 @@ def find_codex_reset(sessions_dir, cwd, min_mtime=None):
         # own episode (a bare sentinel would block later NORESET stops).
         return f"{USAGE_NORESET}:{int(_mtime(candidates[0][0]))}"
     return result
+
+
+def reset_from_rollout_file(path):
+    """_reset_from_lines over one rollout file's tail (M3: exact-thread
+    lookup by the socket thread's own path, not cwd guessing)."""
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 1048576))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return None
+    return _reset_from_lines(lines)
+
+
+def resumed_evidence_from_rollout_file(path):
+    """_resumed_evidence_from_lines over one rollout file's tail."""
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 1048576))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return False
+    return _resumed_evidence_from_lines(lines)
+
+
+def _resumed_evidence_from_lines(lines):
+    """True only on POSITIVE evidence the session moved past a limit
+    stop (N2): a non-limit task_complete as the latest completion, or
+    an uncapped primary snapshot NEWER than the limit completion. A
+    bare task_started (a turn in progress, possibly the failing turn
+    our own send started) is NOT evidence."""
+    _sentinel = object()
+    latest_error = _sentinel
+    primary_capped = None
+    post_error_capped = None  # newest primary newer than latest completion
+    for line in reversed(lines):
+        if '"task_complete"' not in line and '"task_started"' not in line \
+                and '"rate_limits"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        ptype = payload.get("type")
+        if ptype == "task_started" and latest_error is _sentinel:
+            return False  # turn in progress: outcome unknown yet
+        if ptype == "task_complete" and latest_error is _sentinel:
+            latest_error = _error_info(payload.get("error"))
+            if latest_error != "usage_limit_exceeded":
+                return True  # latest turn ended otherwise
+            return post_error_capped is False
+        rl = payload.get("rate_limits")
+        if not isinstance(rl, dict):
+            continue
+        primary = rl.get("primary")
+        if isinstance(primary, dict):
+            if primary_capped is None:
+                primary_capped = _percent_capped(
+                    primary.get("used_percent"))
+            if latest_error is _sentinel and post_error_capped is None:
+                post_error_capped = primary_capped
+    if latest_error is not _sentinel:
+        return latest_error != "usage_limit_exceeded" \
+            or post_error_capped is False
+    return primary_capped is False  # uncapped primary, no stop recorded
+
+
+def find_codex_resumed(sessions_dir, cwd, min_mtime=None):
+    """Positive resumed/uncapped evidence in the newest matching rollout."""
+    candidates = _codex_matching_rollouts(sessions_dir, cwd, min_mtime)
+    if not candidates:
+        return False
+    return _resumed_evidence_from_lines(candidates[0][1].splitlines())
 
 
 def _claude_still_limited(cwd, projects=None, launch_time=None):
@@ -501,9 +652,10 @@ def _claude_still_limited(cwd, projects=None, launch_time=None):
             None)
         if newest is None:
             continue  # no conversational entry in window: no evidence
-        blob = json.dumps(newest)[:4000].lower()
-        if newest.get("isApiErrorMessage") or "session limit" in blob \
-                or "usage limit" in blob:
+        # API-error flag ONLY (H4): free text mentioning a limit ("docs
+        # say the usage limit resets at...") in an ordinary reply must
+        # never count as still-limited and fire an unrequested send.
+        if newest.get("isApiErrorMessage"):
             _any_limited = True
             return True  # any matching transcript still limited (#4:
             # a resumed peer session must not veto this session's send)
@@ -567,6 +719,11 @@ def _stopped_candidates(call, cwd, thread_id=None, originators=None):
         if th.get("threadSource") != "user" or th.get("parentThreadId"):
             continue
         if originators is not None and th.get("originator") not in originators:
+            continue
+        if originators is None and not thread_id and cwd is not None \
+                and th.get("originator") in GUI_ORIGINATORS:
+            # M1: a cwd-scoped CLI search must never start a turn on a
+            # GUI thread (explicit thread_id GUI delivery still works).
             continue
         if (th.get("status") or {}).get("type") == "active":
             saw_active = True
@@ -633,8 +790,8 @@ def codex_socket_deliver(call, cwd, text, resets_at, allow_early=False,
     key = idem_key or f"continue-agent:{tid}:{resets_at}"
     if cancel_check is not None and cancel_check():
         # User typed / disabled while RPCs were in flight: abort
-        # BEFORE anything is sent (checked result discarded by caller;
-        # tray never passes cancel_check so it can't fall to typing).
+        # BEFORE anything is sent (callers discard this outcome; the
+        # tray passes cancel_check too and never falls to typing).
         return "not_sent_safe", "cancelled before turn/start"
     try:
         r = call("turn/start", {
@@ -837,6 +994,8 @@ class Wrapper:
         self.seen_resets = set()     # session-file resets_at already handled
         self.output_seen = set()     # output minute-epochs already handled
         self.sent_episodes = []      # episode epochs already sent (once each)
+        self._sent_resets_numeric = []  # resets epochs of actual sends (R6-1)
+        self._socket_send_times = []    # wall times of socket sends (R8-2)
         self.send_count = 0
         self.output_lockout_until = 0.0
         self._lockout_logged = False
@@ -848,6 +1007,7 @@ class Wrapper:
         self._out_clean_snapshot = 0
         self._draft = 0              # unsent draft characters (approx)
         self._draft_defers = 0
+        self._pending_single_at = 0.0  # isolated-keystamp (issue R3-1)
         self._in_paste = False
         self._in_stash = b""         # partial escape held across reads
         self._stash_at = 0.0
@@ -855,6 +1015,8 @@ class Wrapper:
         self._master_sel = None
         self._sock_job = None        # in-flight socket delivery (worker)
         self._at_fire = None         # deferred --at fire while disabled
+        self._at_reset = None        # intended reset epoch for --at verify
+        self._at_cancelled = False   # user cancelled the --at pending entry
         self._script_path = os.path.abspath(__file__)
         try:
             self._script_mtime = os.stat(self._script_path).st_mtime_ns
@@ -892,12 +1054,27 @@ class Wrapper:
             or (_gm0.strip() if isinstance(_gm0, str) and _gm0.strip()
                 else None) or "continue"
         self.no_control = bool(getattr(args, "no_control_file", False))
-        inst_dir = os.path.join(os.path.dirname(self.control_path)
-                                or state_dir, "instances")
+        # L3: instances/ ALWAYS lives in the default state dir, even
+        # with a custom --control-file: otherwise the default tray
+        # cannot see this wrapper and mistakes the wrapped child for
+        # an unwrapped agent (two senders, same cwd).
+        inst_dir = os.path.join(state_dir, "instances")
         # Always publish the instance file (even --no-control-file):
         # otherwise the tray mistakes the wrapped child for an
         # unwrapped agent and a second sender can arm the same cwd.
+        # B4: publish to BOTH the default dir and the control-file dir
+        # when they differ, so a tray running on either state dir
+        # (default or custom --state-dir paired with --control-file)
+        # can see this wrapper. instance_path stays the default one.
         self.instance_path = os.path.join(inst_dir, f"{os.getpid()}.json")
+        self.instance_paths = [self.instance_path]
+        _ctrl_dir = os.path.dirname(self.control_path) or state_dir
+        _ctrl_inst = os.path.join(_ctrl_dir, "instances",
+                                  f"{os.getpid()}.json")
+        if os.path.abspath(_ctrl_inst) != os.path.abspath(
+                self.instance_path):
+            self.instance_paths.append(_ctrl_inst)
+        self._noreset_blocked = False  # M2: NORESET send awaits resume
 
     # -- logging / notification -------------------------------------------------
     def write_instance(self):
@@ -921,14 +1098,26 @@ class Wrapper:
             "pending_source": self.pending[1] if self.pending else None,
             "updated": time.time(),
         }
-        try:
-            os.makedirs(os.path.dirname(self.instance_path), exist_ok=True)
-            tmp = f"{self.instance_path}.tmp{os.getpid()}.{random.randrange(1 << 30)}"
-            with open(tmp, "w") as f:
-                json.dump(data, f)
-            os.replace(tmp, self.instance_path)
-        except OSError:
-            pass
+        for _path in getattr(self, "instance_paths",
+                             [self.instance_path]):
+            try:
+                os.makedirs(os.path.dirname(_path), mode=0o700,
+                            exist_ok=True)
+                tmp = f"{_path}.tmp{os.getpid()}.{random.randrange(1 << 30)}"
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT
+                                       | os.O_EXCL, 0o600), "w") as f:
+                    json.dump(data, f)
+                os.replace(tmp, _path)
+            except OSError:
+                continue
+
+    def _remove_instances(self):
+        for _path in getattr(self, "instance_paths",
+                             [self.instance_path]):
+            try:
+                os.unlink(_path)
+            except OSError:
+                pass
 
     def _other_wrapper_same_cwd(self):
         """Another LIVE wrapped Codex session shares this cwd.
@@ -964,6 +1153,76 @@ class Wrapper:
                 continue
             return True
         return False
+
+    def _foreign_codex_same_cwd(self, proc_root="/proc"):
+        """H1: a live UNWRAPPED Codex process shares this cwd.
+
+        Session-file matching is cwd-only: an unwrapped peer's rollout
+        (newest file) is invisible to _other_wrapper_same_cwd() yet can
+        schedule this wrapper, or veto its send at fire time. Any Codex
+        process in the same cwd outside our own child tree makes the
+        shared session files ambiguous. Headless `codex exec` runs are
+        excluded (their rollouts never match user-thread filtering)."""
+        if self.app_kind not in CODEX_KINDS:
+            return False
+        try:
+            pids = [int(d) for d in os.listdir(proc_root) if d.isdigit()]
+        except OSError:
+            return False
+        ppid = {}
+        children = {}
+        for pid in pids:
+            try:
+                with open(os.path.join(proc_root, str(pid), "stat"),
+                          "rb") as f:
+                    ppid[pid] = int(
+                        f.read().rsplit(b")", 1)[-1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            children.setdefault(ppid[pid], []).append(pid)
+        exclude = {os.getpid()}
+        if self.child_pid:
+            exclude.add(self.child_pid)
+            stack = [self.child_pid]  # own tree: child + descendants
+            while stack:
+                cur = stack.pop()
+                for kid in children.get(cur, ()):
+                    if kid not in exclude:
+                        exclude.add(kid)
+                        stack.append(kid)
+        for pid in pids:
+            if pid in exclude:
+                continue
+            try:
+                with open(os.path.join(proc_root, str(pid), "cmdline"),
+                          "rb") as f:
+                    parts = [p.decode("utf-8", "ignore")
+                             for p in f.read().split(b"\0") if p]
+            except OSError:
+                continue
+            if not parts:
+                continue
+            _base = os.path.basename(parts[0]).lower()
+            if not _base.startswith("codex"):
+                continue
+            _toks = {p.lower() for p in parts[1:]}
+            if "codex-code-mode" in _base or "app-server" in _toks \
+                    or "mcp-server" in _toks or "exec" in _toks:
+                continue  # daemon/headless host, not an interactive
+                # session (B1: `codex app-server` outliving its
+                # launcher must not disable this wrapper)
+            try:
+                if os.readlink(os.path.join(proc_root, str(pid),
+                                            "cwd")) == self.cwd:
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def _ambiguous_codex_cwd(self):
+        """Another wrapper OR an unwrapped Codex shares this cwd (H1)."""
+        return self._other_wrapper_same_cwd() \
+            or self._foreign_codex_same_cwd()
 
     def _window_armed(self):
         """Per-window selection: targets.json {"pid:starttime": bool}
@@ -1004,40 +1263,85 @@ class Wrapper:
             self.message = msg
             self.log(f"continue message changed to {msg!r} (config file)")
 
+    def _rearm_at(self, just_enabled=False):
+        """M4: --at is an explicit clock fire: keep it armed until near
+        its time. Typing early (first prompt) cancels the pending
+        entry but re-arms here; within 120s of the fire a cancel
+        sticks. _at_fire survives cancel() and is cleared only when
+        it fires, goes stale, or is dropped near-fire. Runs even with
+        --no-control-file (N4), where refresh_enabled otherwise exits."""
+        if self.pending and self.pending[1] != "--at clock time":
+            # R9-low: a newer non---at fire supersedes an older user
+            # cancel: clearing here stops a stale flag from dropping
+            # --at after that fire is consumed without sending. A
+            # fresh user cancel sets the flag again via cancel().
+            self._at_cancelled = False
+            return
+        if not self.enabled or self._at_fire is None or self.pending:
+            return
+        if getattr(self, "_sock_job", None):
+            # R4-1: a socket send for a real episode is in flight
+            # (pending already consumed): re-arming --at now would
+            # race record_send. Wait for the outcome (next ticks).
+            return
+        _now = time.time()
+        if self._at_fire < _now - 120:
+            self.log("dropped stale --at fire (deferred too long)")
+            self._at_fire = None
+            self._at_cancelled = False
+        elif self._at_fire > _now + 120 or just_enabled:
+            if round(self._at_fire) in self.fired:
+                self._at_fire = None
+                self._at_cancelled = False
+            else:
+                # N3: re-arms after every early keystroke must not
+                # spam a desktop notification per poll tick.
+                self._at_cancelled = False
+                self.schedule(self._at_fire, "--at clock time",
+                              notify=False)
+        elif getattr(self, "_at_cancelled", False):
+            # R7-2: only a REAL user cancel drops a near-fire --at. A
+            # pending slot consumed by an earlier real fire (NORESET
+            # guess, aborted attempt) leaves the flag clear and the
+            # --at simply re-arms below for its remaining <120s.
+            self.log("--at fire cancelled near its time; not re-arming",
+                     notify=False)
+            self._at_fire = None
+            self._at_cancelled = False
+        else:
+            self._at_cancelled = False
+            self.schedule(self._at_fire, "--at clock time", notify=False)
+
     def refresh_enabled(self):
         """Effective = global on AND window armed AND app enabled (tray)."""
         if self.no_control:
+            self._rearm_at()
             return
         global_on = read_enabled(self.control_path)
         armed = self._window_armed()
         app_on = app_enabled(self._read_cfg(), self.app_kind) \
             if self.app_kind else True
         now_enabled = global_on and armed and app_on
-        if now_enabled == self.enabled:
-            return
-        self.enabled = now_enabled
-        if not global_on:
-            why = "tray global toggle"
-        elif not app_on:
-            why = f"tray app toggle ({self.app_kind})"
-        else:
-            why = "tray window selection"
-        if not now_enabled:
-            self.cancel(f"disabled via {why}")
-        else:
-            self.seen_resets.clear()   # allow (re)scheduling from poll
-            self.output_seen.clear()
-            self._cancelled_keys.clear()  # explicit re-enable re-arms
-            if self._at_fire is not None and not self.pending:
-                _at = self._at_fire
-                self._at_fire = None
-                if _at < time.time() - 120:
-                    self.log("dropped stale --at fire (deferred too long)")
-                else:
-                    self.schedule(_at, "--at clock time")
-        self.log(f"auto-continue {'enabled' if now_enabled else 'disabled'}"
-                 f" ({why})")
-        self.write_instance()
+        _just_enabled = False
+        if now_enabled != self.enabled:
+            self.enabled = now_enabled
+            if not global_on:
+                why = "tray global toggle"
+            elif not app_on:
+                why = f"tray app toggle ({self.app_kind})"
+            else:
+                why = "tray window selection"
+            if not now_enabled:
+                self.cancel(f"disabled via {why}")
+            else:
+                _just_enabled = True
+                self.seen_resets.clear()  # allow (re)scheduling from poll
+                self.output_seen.clear()
+                self._cancelled_keys.clear()  # explicit re-enable re-arms
+            self.log(f"auto-continue {'enabled' if now_enabled else 'disabled'}"
+                     f" ({why})")
+            self.write_instance()
+        self._rearm_at(just_enabled=_just_enabled)
 
     def _sessions_dir(self):
         return self.args.sessions_dir or \
@@ -1084,15 +1388,22 @@ class Wrapper:
                 "focused_typing": False}
 
     def delay(self):
-        lo, hi = self.args.min_delay_seconds, self.args.max_delay_seconds
+        lo_in, hi_in = self.args.min_delay_seconds, \
+            self.args.max_delay_seconds
+        lo = 180 if lo_in is None else lo_in
+        hi = 600 if hi_in is None else hi_in
+        # L1: clamp the CLI one-sided case before per-app overrides
+        # (--min-delay-seconds 900 alone must give 900, not 600-900).
+        lo, hi = clamp_delay_bounds(lo, hi, lo_in is not None,
+                                    hi_in is not None)
         if self.app_kind:
             lo, hi = app_delays(self._read_cfg(),
                                 self.app_kind, lo, hi)
-        lo, hi = sorted((lo, hi))
+        lo, hi = clamp_delay_bounds(lo, hi)
         return random.randint(lo, hi)
 
     def schedule(self, fire_epoch, source, force=False, resets=None,
-                 episode=None):
+                 episode=None, notify=True):
         """True if pending was set, False if refused (callers use this
         to avoid marking episodes seen for fires that never scheduled)."""
         if not self.enabled:
@@ -1110,11 +1421,20 @@ class Wrapper:
         if self.pending and round(self.pending[0]) == key:
             return False
         if self.pending and self.pending[1] == "--at clock time" \
-                and source != "--at clock time":
-            return False  # explicit --at fire is never silently replaced
+                and source != "--at clock time" \
+                and fire_epoch >= self.pending[0]:
+            # B2: --at is never replaced by a LATER fire, but an
+            # earlier real limit resume must win (it re-arms after).
+            return False
         if self.pending and source == "codex session file" \
                 and not isinstance(resets, (int, float)):
-            return False  # NORESET guess never replaces ANY pending fire
+            # NORESET guess never replaces a pending fire, EXCEPT a
+            # distant --at when the guess fires earlier (R3-6): the
+            # stop is now, the --at may be hours out; --at re-arms
+            # after (or is cleared by the successful send, R3-2).
+            if not (self.pending[1] == "--at clock time"
+                    and fire_epoch < self.pending[0]):
+                return False
         if self.pending and not force \
                 and self.pending[1] == "codex session file":
             if not isinstance(self.pending[2], (int, float)) \
@@ -1127,14 +1447,21 @@ class Wrapper:
         self.pending = (fire_epoch, source, resets,
                         episode if episode is not None else resets,
                         fire_epoch)  # 5th: first-attempt epoch (retry deadline)
+        _hint = ("typing cancels (re-arms if >2 min away)"
+                 if source == "--at clock time"
+                 else "type anything to cancel")
         self.log(f"scheduled 'continue' at {when:%H:%M:%S} ({source}); "
-                 f"type anything to cancel")
+                 f"{_hint}", notify=notify)
         self.write_instance()
         return True
 
-    def cancel(self, why):
+    def cancel(self, why, user=False):
         if self._submit_at:
             self._submit_at = None
+            # L4: the message text was already queued to the child and
+            # stays in the input box; count it as draft so a later
+            # send defers instead of producing 'continuecontinue'.
+            self._draft += len(self.message)
             self.log("submit cancelled: user typed during submit window")
         if self._sock_job and not self._sock_job.get("cancelled"):
             # ALSO set the worker's gate event: disabling/typing must
@@ -1144,11 +1471,21 @@ class Wrapper:
             _ev = self._sock_job.get("cancel_event")
             if _ev is not None:
                 _ev.set()
+        if user:
+            # R8-1: ANY real user cancel (typing/Esc, whatever fire was
+            # pending, even mid-socket-job or submit window with no
+            # pending slot) invalidates a near-fire --at re-arm.
+            self._at_cancelled = True
         if self.pending:
             _key = self.pending[2]
             if _key is not None:
                 self._cancelled_keys.add(_key)
-            self.log(f"cancelled pending fire ({why})")
+            # R3-5: a distant --at re-arms on the next tick; notifying
+            # every keystroke-cancel is spam. Near-fire cancels notify.
+            _quiet = self.pending[1] == "--at clock time" \
+                and self.pending[0] > time.time() + 120
+            self.log(f"cancelled pending fire ({why})",
+                     notify=not _quiet)
             self.pending = None
             self.write_instance()
 
@@ -1157,13 +1494,13 @@ class Wrapper:
             return
         if self.app_kind not in CODEX_KINDS:
             return  # only Codex kinds poll Codex session files
-        if self._other_wrapper_same_cwd():
-            # cwd-scoped matching is ambiguous with a peer wrapper:
-            # neither may schedule from the shared session files.
-            # (Own-output detection below remains unambiguous.)
+        if self._ambiguous_codex_cwd():
+            # cwd-scoped matching is ambiguous with a peer (wrapped or
+            # unwrapped, H1): neither may schedule from the shared
+            # session files. (Own-output detection remains unambiguous.)
             if not self._shared_warned:
                 self._shared_warned = True
-                self.log("another wrapped Codex session shares this cwd; "
+                self.log("another Codex session shares this cwd; "
                          "session-file scheduling disabled (ambiguous)")
             return
         self._shared_warned = False
@@ -1175,6 +1512,20 @@ class Wrapper:
                                   min_mtime=self.launch_time - 2)
         now = time.time()
         if resets is None:
+            # M2/N2: clear the NORESET latch only on POSITIVE resumed
+            # evidence (non-limit completion / uncapped primary newer
+            # than the stop). resets=None alone also fires mid-turn
+            # (task_started of the failing turn our send started):
+            # clearing then would re-arm the hourly loop.
+            if getattr(self, "_noreset_blocked", False):
+                try:
+                    _resumed = find_codex_resumed(
+                        sessions_dir, self.cwd,
+                        min_mtime=self.launch_time - 2)
+                except Exception:
+                    _resumed = False
+                if _resumed:
+                    self._noreset_blocked = False
             return
         if isinstance(resets, str):
             # USAGE_NORESET[:epoch]: stopped by the limit but no
@@ -1182,6 +1533,8 @@ class Wrapper:
             # key is per-stop; apply the delay from now.
             if resets in self.seen_resets or resets in self._cancelled_keys:
                 return
+            if getattr(self, "_noreset_blocked", False):
+                return  # M2: failed NORESET send awaits a resumed turn
             if now - self._last_noreset_send < 3600:
                 return  # NORESET lockout after a send (#1, no infinite sends)
             self.seen_resets.add(resets)
@@ -1234,15 +1587,59 @@ class Wrapper:
             # 8KB budget in seconds even when nothing actually resumed.
             return (self._out_clean_total
                     - self._out_clean_snapshot) <= 8192
+        if source == "--at clock time":
+            # R4-1/R4-2 + R5-R1/R3: --at survives earlier sends (a
+            # NORESET guess may have failed), so verify at fire time,
+            # but skip ONLY on positive evidence it is done: an
+            # episode already sent for this reset, a later window, or
+            # resumed evidence in the rollout. No evidence (ambiguous
+            # cwd, pre-launch rollout, parser failure) sends: --at is
+            # an explicit user-requested clock fire, never vetoed by
+            # a peer's newer rollout.
+            _est = getattr(self, "_at_reset", None)
+            if _est is not None and any(
+                    abs(s - _est) <= EPISODE_PROXIMITY_SECONDS
+                    for s in getattr(self, "_sent_resets_numeric", ())):
+                return False  # already sent for this reset (R5-R3)
+            if _est is not None and any(
+                    t >= _est - 600
+                    for t in getattr(self, "_socket_send_times", ())):
+                return False  # socket send at/after this reset (R8-2)
+            if self.app_kind in ("claude", "claude-desktop"):
+                return _claude_still_limited(
+                    self.cwd, launch_time=self.launch_time)
+            if self.app_kind not in CODEX_KINDS or self.args.no_session_file:
+                return True  # explicit clock fire, nothing to verify
+            if self._ambiguous_codex_cwd():
+                return True  # peer rollout must not veto --at (R5-R1)
+            try:
+                cur = find_codex_reset(self._sessions_dir(), self.cwd,
+                                       min_mtime=self.launch_time - 2)
+            except Exception:
+                return True  # no evidence: explicit fire proceeds
+            if cur is None:
+                try:
+                    _resumed = find_codex_resumed(
+                        self._sessions_dir(), self.cwd,
+                        min_mtime=self.launch_time - 2)
+                except Exception:
+                    _resumed = False
+                return not _resumed  # skip only if positively resumed
+            if isinstance(cur, str):
+                return True  # NORESET sentinel: still stopped
+            return _est is None or abs(cur - _est) <= 300
         if self.args.no_session_file or self.app_kind not in CODEX_KINDS:
             return True
-        if source.startswith("output") and self._other_wrapper_same_cwd():
+        if source.startswith("output") and self._ambiguous_codex_cwd():
             # Own-terminal notice is the evidence; the shared-cwd
-            # session file may belong to the peer wrapper (its newest
-            # rollout must not starve/veto this session's send).
+            # session file may belong to a peer (wrapped or unwrapped,
+            # H1) whose newest rollout must not starve/veto this send.
             return True
-        cur = find_codex_reset(self._sessions_dir(), self.cwd,
-                               min_mtime=self.launch_time - 2)
+        try:
+            cur = find_codex_reset(self._sessions_dir(), self.cwd,
+                                   min_mtime=self.launch_time - 2)
+        except Exception:
+            return False  # H3: a parser blowup must skip, never kill
         if source == "codex session file":
             if isinstance(resets, (int, float)):
                 if isinstance(cur, str):
@@ -1256,9 +1653,35 @@ class Wrapper:
             return cur is not None  # includes USAGE_NORESET sentinel
         return True
 
-    def record_send(self, source, resets, ep, sent=True):
+    def record_send(self, source, resets, ep, sent=True, unknown=False,
+                    via_socket=False):
         self.sent_episodes.append(ep)
         self.send_count += 1
+        # R6-1/R7-1: resets that count against a later --at for the
+        # same reset: ACTUAL sends (sent=True) and 'unknown' socket
+        # outcomes (unknown=True: may have started a turn, so --at
+        # must not send a second continue blind). NORESET guesses
+        # (ep is a fire time, resets is a sentinel) and aborted
+        # active/ambiguous/limited outcomes never count. Successful
+        # output sends without a numeric resets_at record their
+        # printed minute+59 as the reset estimate.
+        if (sent or unknown) and isinstance(resets, (int, float)) \
+                and not isinstance(resets, bool):
+            self._sent_resets_numeric.append(resets)
+        elif sent and source.startswith("output") \
+                and isinstance(ep, (int, float)) \
+                and not isinstance(ep, bool):
+            self._sent_resets_numeric.append(ep + 59)
+        if via_socket and (sent or unknown):
+            # R8-2: a socket send required ordinaryUsageAllowed, so it
+            # is not a pre-reset guess: timestamp it against --at even
+            # when resets is a NORESET sentinel (pty guesses exempt).
+            self._socket_send_times.append(time.time())
+        if isinstance(resets, str):
+            # M2: each failed NORESET continue creates a new stop key,
+            # so exactly-once needs this latch until poll_sessions
+            # observes the session resumed/uncapped (resets is None).
+            self._noreset_blocked = True
         if (source == "codex session file"
                 and not isinstance(resets, (int, float))) \
                 or source.startswith("output"):
@@ -1273,11 +1696,32 @@ class Wrapper:
         if sent and source == "codex session file" \
                 and isinstance(resets, (int, float)):
             self.awaiting = (resets, time.time() + RESUME_CHECK_SECONDS)
+        # R4-2: deliberately do NOT clear _at_fire here. A successful
+        # real send may be an early NORESET pty guess that failed; the
+        # user's --at (the correct reset time) must survive it. The
+        # double-send hazard is handled at --at fire time instead:
+        # _still_capped re-verifies the session is still stopped for
+        # the intended reset before sending (see --at branch there).
 
-    def episode_precheck(self, resets, episode, fire_epoch):
+    def episode_precheck(self, resets, episode, fire_epoch, source=None):
         """True if a send may proceed (budget + episode not yet sent)."""
         if self.send_count >= MAX_SENDS_PER_RUN:
             return False
+        if source == "--at clock time":
+            # R7-2: --at's own episode is its intended reset, not its
+            # fire time: a NORESET attempt minutes earlier (recorded
+            # in sent_episodes by fire time) must not suppress it.
+            # Only actual sends for numeric resets count (mirrors the
+            # _still_capped --at check; budget above still applies).
+            _est = getattr(self, "_at_reset", None)
+            if _est is None:
+                return True
+            return not any(
+                abs(s - _est) <= EPISODE_PROXIMITY_SECONDS
+                for s in getattr(self, "_sent_resets_numeric", ())) \
+                and not any(
+                    t >= _est - 600
+                    for t in getattr(self, "_socket_send_times", ()))
         ep = episode if episode is not None else (
             resets if resets is not None else fire_epoch)
         return not any(abs(ep - s) <= EPISODE_PROXIMITY_SECONDS
@@ -1347,21 +1791,35 @@ class Wrapper:
             if minute_epoch - now_ts > 5 * 3600:
                 self.output_seen.add(minute_epoch - 86400)
                 return  # stale replay, not a live stop
+        if minute_epoch - now_ts > 5 * 3600:
+            # L2: far-future same-day times (e.g. 00:30 seeing "11:00
+            # PM" = 22.5h out) are not a live 5h-window stop either.
+            self.output_seen.add(minute_epoch)
+            return
         if minute_epoch in self.output_seen:
             return  # same notice redrawn; don't draw a second random delay
         cur = None
         if self.app_kind in CODEX_KINDS and not self.args.no_session_file \
-                and not self._other_wrapper_same_cwd():
+                and not self._ambiguous_codex_cwd():
             # Cross-check: session file must agree this is the live stop.
             # USAGE_NORESET (stopped, no resets_at) counts as agreement.
             # Not marked seen on mismatch: a redraw may succeed once the
             # session file catches up. `cur` is stored as the pending
             # fire's cancel key so a user cancel blocks poll re-arming
             # of this same stop even before the first poll (#3).
-            cur = find_codex_reset(self._sessions_dir(), self.cwd,
-                                   min_mtime=self.launch_time - 2)
+            try:
+                cur = find_codex_reset(self._sessions_dir(), self.cwd,
+                                       min_mtime=self.launch_time - 2)
+            except Exception:
+                return  # H3: a parser blowup must never kill the relay
             if cur is None or (isinstance(cur, int)
                                and abs(cur - (minute_epoch + 59)) > 300):
+                return
+            if isinstance(cur, str) \
+                    and getattr(self, "_noreset_blocked", False):
+                # M2: a NORESET send already failed once; do not loop
+                # hourly until the session shows resumed/uncapped.
+                self.output_seen.add(minute_epoch)
                 return
         # A stop the user cancelled (by typing) must not re-arm from a
         # redrawn notice either: match the session key and the minute.
@@ -1407,6 +1865,54 @@ class Wrapper:
         Enter/Ctrl-C/Ctrl-U clear (incl. kitty CSI-u forms);
         backspace decrements; LF alone does not submit; bracketed
         paste content counts as draft text (its CRs are literal)."""
+        # R3-1: isolated single printable keys are approval/navigation
+        # presses ('y'/'1' answered to an agent prompt), not draft
+        # text. A lone key becomes "pending": a second char within 1s
+        # (typing burst) counts both; still lone after 1s it expires
+        # uncounted. Repeated approvals (y, 1, y...) therefore never
+        # accumulate into a false draft, while real typing does.
+        _now = time.monotonic()
+        _pending = getattr(self, "_pending_single_at", 0.0)
+        if _pending and _now - _pending > 1.0:
+            _pending = 0.0  # expired lone key: discard
+        # R4-3: a chunk of ONLY escape sequences (kitty key releases,
+        # arrows, function keys) is not real text following a lone key:
+        # discard the pending key instead of promoting it. Kitty
+        # Enter/Ctrl-C/Ctrl-U presses keep their clear semantics via
+        # the normal path below; paste markers likewise.
+        if clean and not self._in_paste \
+                and not _ANY_ESC_RE.sub(b"", clean) \
+                and b"\x1b[20" not in clean:
+            _csi = re.findall(
+                rb"\x1b\[(\d+)(?::\d*)*?(?:;(\d+))?(?::(\d+))?u", clean)
+            if _csi and all(g[2] == b"3" for g in _csi):
+                # R5-R2: pure key-RELEASE chunk (plain-byte press +
+                # CSI-u release in kitty terminals): no draft effect
+                # and the pending char survives for the next key.
+                return
+            _has_clear_press = any(
+                g[2] != b"3" and (int(g[0]) == 13
+                                  or (int(g[0]) in (99, 117)
+                                      and g[1] and (int(g[1]) - 1) & 4))
+                for g in _csi)
+            if not _has_clear_press:
+                self._pending_single_at = 0.0  # lone key unpromoted
+                return
+        if len(clean) == 1 and 32 <= clean[0] < 127 \
+                and not self._in_paste:
+            if self._draft > 0:
+                self._draft += 1  # burst continuation
+            elif _pending:
+                self._draft = 2  # second quick char: real typing
+                _pending = 0.0
+            else:
+                _pending = _now  # lone key: wait and see
+            self._pending_single_at = _pending
+            return
+        if _pending:
+            self._draft += 1  # burst starts with the pending char
+            _pending = 0.0
+        self._pending_single_at = _pending
         # Split bracketed-paste segments (stateful across chunks).
         segments = []
         pos = 0
@@ -1443,7 +1949,7 @@ class Wrapper:
 
             _pos = 0
             for mm in re.finditer(
-                    rb"\x1b\[(\d+)(?:;(\d+))?(?::(\d+))?u", seg):
+                    rb"\x1b\[(\d+)(?::\d*)*?(?:;(\d+))?(?::(\d+))?u", seg):
                 _count(seg[_pos:mm.start()])
                 _pos = mm.end()
                 if mm.group(3) == b"3":
@@ -1488,15 +1994,20 @@ class Wrapper:
 
     def _pty_send(self, src, resets, ep, episode=None, first_attempt=None):
         """Type the message into our own pty (delayed Enter). When an
-        unsent draft is suspected, DEFER (bounded) instead of
+        unsent draft is suspected, DEFER (bounded 6x60s) instead of
         consuming the episode: appending would submit
-        '<draft>continue', but a miscounted draft must not lose the
-        send outright."""
+        '<draft>continue'. If the draft survives every defer it is
+        real text: drop the send (H2), never append + Enter."""
         if not self.enabled:
             self.log("skipped send: disabled at fire time")
             self.write_instance()
             return False
-        if self._draft > 0:
+        # N1: a lone character is an approval/navigation keypress
+        # (e.g. Claude/Codex '1'/'y' answered without Enter), not a
+        # half-written prompt. Only 2+ chars count as a draft: the
+        # harm of appending after one stray char is far smaller than
+        # dropping the send over an approval key.
+        if self._draft > 1:
             self._draft_defers += 1
             if self._draft_defers <= 6:
                 self.pending = (time.time() + 60, src, resets,
@@ -1506,19 +2017,22 @@ class Wrapper:
                          f"({self._draft} chars); retry in 60s "
                          f"({self._draft_defers}/6)")
             else:
-                # Draft counter never self-clears without input (any
-                # input would have cancelled the pending fire), so a
-                # miscounted draft would lose the send forever. After
-                # 6 untouched minutes, send anyway and say so loudly:
-                # a wrong append is visible/correctable, a lost send
-                # is a silently dead session.
-                self.log(f"sending despite suspected draft untouched "
-                         f"for 6 defers ({self._draft} chars); check "
-                         f"the input box", notify=True)
-                self._draft = 0
-            if self._draft > 0:
+                # H2: after 6 untouched defers the draft is real user
+                # text, not a miscount: DROP the send instead of
+                # appending 'continue' + Enter to a half-written
+                # prompt (which may then run unattended). Consume the
+                # episode so it cannot re-arm from the same stop.
+                self.log(f"dropped send: unsent draft ({self._draft} "
+                         f"chars) untouched for 6 defers; submitting "
+                         f"your text as-is would be wrong — send "
+                         f"'continue' manually when ready", notify=True)
+                self.record_send(src, resets, ep, sent=False)
+                self._draft_defers = 0
                 self.write_instance()
                 return False
+            # defer path: draft still suspected -> retry in 60s
+            self.write_instance()
+            return False
         self._draft_defers = 0
         self.record_send(src, resets, ep)
         try:
@@ -1527,6 +2041,11 @@ class Wrapper:
             self.log("send failed: agent pty closed (exited?)")
             self.write_instance()
             return False
+        # R3-1: our delayed Enter submits whatever is in the box
+        # (a tolerated single char included): the draft is consumed.
+        # A submit cancelled in the window re-adds len(message) (L4).
+        self._draft = 0
+        self._pending_single_at = 0.0
         self._submit_at = time.time() + 0.3
         self.write_instance()
         return True
@@ -1549,13 +2068,15 @@ class Wrapper:
         status, detail = job["box"].get("v", ("unknown", "worker lost"))
         src, resets, ep = job["src"], job["resets"], job["ep"]
         if job.get("cancelled") and status != "sent":
-            self.record_send(src, resets, ep, sent=False)
+            self.record_send(src, resets, ep, sent=False,
+                             unknown=status == "unknown",
+                             via_socket=True)
             self.log(f"socket send discarded ({status}): user typed "
                      f"during delivery; not typing")
             self.write_instance()
             return True
         if status == "sent":
-            self.record_send(src, resets, ep)
+            self.record_send(src, resets, ep, via_socket=True)
             self.log(f"sent {self.message!r} via codex app-server "
                      f"socket (thread {detail})")
             self.write_instance()
@@ -1596,8 +2117,12 @@ class Wrapper:
             self.write_instance()
             return True
         if status in ("active", "ambiguous", "unknown"):
-            # Never type on a don't-send/unknown outcome.
-            self.record_send(src, resets, ep, sent=False)
+            # Never type on a don't-send/unknown outcome. 'unknown'
+            # may have started a turn: count its reset against --at
+            # (R7-1); active/ambiguous provably sent nothing.
+            self.record_send(src, resets, ep, sent=False,
+                             unknown=status == "unknown",
+                             via_socket=True)
             self.log(f"socket send aborted ({status}: {detail}); "
                      f"not typing")
             self.write_instance()
@@ -1614,9 +2139,9 @@ class Wrapper:
             flags += ["--app", a.app]
         if getattr(a, "message", None):
             flags += ["--message", a.message]
-        if getattr(a, "min_delay_seconds", 180) != 180:
+        if getattr(a, "min_delay_seconds", None) is not None:
             flags += ["--min-delay-seconds", str(a.min_delay_seconds)]
-        if getattr(a, "max_delay_seconds", 600) != 600:
+        if getattr(a, "max_delay_seconds", None) is not None:
             flags += ["--max-delay-seconds", str(a.max_delay_seconds)]
         # --at deliberately NOT replayed: a relaunched days later would
         # arm an unrelated clock fire with no limit connection.
@@ -1663,10 +2188,7 @@ class Wrapper:
         except OSError as e:
             print(f"continue-agent: cannot run {argv[0]!r}: {e}",
                   file=sys.stderr)
-            try:
-                os.unlink(self.instance_path)
-            except OSError:
-                pass
+            self._remove_instances()
             return 127
         self.child_pid = child.pid
         os.close(slave)
@@ -1700,11 +2222,12 @@ class Wrapper:
                 h, m, s, has_sec = self.args.at
                 base = clock_to_epoch(h, m, s)
                 # HH:MM is truncated minute like printed notice; :SS exact.
-                fire = base + (0 if has_sec else 59) + self.delay()
-                self._at_fire = fire  # deferred if currently disabled
+                self._at_reset = base + (0 if has_sec else 59)
+                fire = self._at_reset + self.delay()
+                # Kept until it fires (M4): refresh_enabled re-arms
+                # after an early cancel / disable-enable cycle.
+                self._at_fire = fire
                 self.schedule(fire, "--at clock time")
-                if self.pending:
-                    self._at_fire = None
             sel = selectors.DefaultSelector()
             self._master_sel = sel
             sel.register(master, selectors.EVENT_READ, "out")
@@ -1747,7 +2270,7 @@ class Wrapper:
                         and time.monotonic() - self._stash_at > 0.05:
                     self._in_stash = b""
                     self._stash_at = 0.0
-                    self.cancel("user input (Esc)")
+                    self.cancel("user input (Esc)", user=True)
                     if self._sock_job:
                         self._sock_job["cancelled"] = True
                         _ev = self._sock_job.get("cancel_event")
@@ -1769,8 +2292,13 @@ class Wrapper:
                             continue
                         clean = self._filter_input(data)
                         if clean:
+                            # N6: cancel BEFORE counting input: Enter
+                            # in the submit window clears the draft in
+                            # _note_input; counting first then letting
+                            # cancel() re-add the message length would
+                            # leave a phantom draft.
+                            self.cancel("user input", user=True)
                             self._note_input(clean)
-                            self.cancel("user input")
                             if self._sock_job \
                                     and not self._sock_job.get("cancelled"):
                                 self._sock_job["cancelled"] = True
@@ -1815,6 +2343,8 @@ class Wrapper:
                 if self._submit_at and time.time() >= self._submit_at:
                     self._submit_at = None
                     if not self.enabled:
+                        # L4: queued text stays in the input box.
+                        self._draft += len(self.message)
                         self.log("submit skipped: disabled during "
                                  "submit window")
                     else:
@@ -1864,14 +2394,16 @@ class Wrapper:
                         (list(self.pending) + [self.pending[0]])[:5]
                     self.pending = None
                     self.fired.add(round(fire))
+                    if src == "--at clock time":
+                        self._at_fire = None  # consumed (M4)
                     if not self.enabled:
                         self.log("skipped send: disabled at fire time")
                         self.write_instance()
                         continue
                     if src == "codex session file" \
-                            and self._other_wrapper_same_cwd():
-                        self.log("skipped send: another wrapped Codex "
-                                 "session shares this cwd (ambiguous)")
+                            and self._ambiguous_codex_cwd():
+                        self.log("skipped send: another Codex session "
+                                 "shares this cwd (ambiguous)")
                         self.seen_resets.discard(resets)  # peer may exit (#12)
                         self.write_instance()
                         continue
@@ -1880,7 +2412,8 @@ class Wrapper:
                                  "5h limit (resumed or window rolled)")
                         self.write_instance()
                         continue
-                    if not self.episode_precheck(resets, episode, fire):
+                    if not self.episode_precheck(resets, episode, fire,
+                                                 source=src):
                         self.log("suppressed send: episode already sent "
                                  "or budget exhausted")
                         self.write_instance()
@@ -1926,10 +2459,7 @@ class Wrapper:
             except Exception:
                 pass
             if self.instance_path:
-                try:
-                    os.unlink(self.instance_path)
-                except OSError:
-                    pass
+                self._remove_instances()
 
 
 def parse_clock(s):
@@ -1954,9 +2484,9 @@ def main(argv=None):
     p.add_argument("--message", default=None,
                    help="text to send at reset (default: tray config file, "
                         "else 'continue')")
-    p.add_argument("--min-delay-seconds", type=int, default=180,
+    p.add_argument("--min-delay-seconds", type=int, default=None,
                    help="min random delay after reset (default 180 = 3 min)")
-    p.add_argument("--max-delay-seconds", type=int, default=600,
+    p.add_argument("--max-delay-seconds", type=int, default=None,
                    help="max random delay after reset (default 600 = 10 min)")
     p.add_argument("--at", type=parse_clock, metavar="HH:MM",
                    help="also fire at this clock time (printed minute)")
@@ -1974,7 +2504,9 @@ def main(argv=None):
     p.add_argument("cmd", nargs=argparse.REMAINDER,
                    help="command to run after --")
     args = p.parse_args(argv)
-    if args.min_delay_seconds < 0 or args.max_delay_seconds < 0:
+    if (args.min_delay_seconds is not None and args.min_delay_seconds < 0) \
+            or (args.max_delay_seconds is not None
+                and args.max_delay_seconds < 0):
         p.error("delays must be >= 0 (negative fires before the reset)")
     if args.cmd and args.cmd[0] == "--":
         args.cmd = args.cmd[1:]

@@ -47,8 +47,8 @@ writing "continue" to it works in a background tab on any Wayland compositor.
    (5-hour) window**: either `used_percent >= 100`, or the latest
    `task_complete` error is `usage_limit_exceeded` (real stops occur at
    95–99% or with no primary snapshot). Weekly-only caps don't trigger.
-   Two wrapped Codex sessions in the same cwd disable session-file
-   scheduling in both (cwd matching would be ambiguous).
+   Two Codex sessions in the same cwd (wrapped or unwrapped) disable
+   session-file scheduling in both (cwd matching would be ambiguous).
    Codex writes the exact `resets_at` epoch there — e.g. the session capped
    today has `resets_at` epoch — the printed "try again at 11:14 PM"
    notice is that epoch truncated to the minute.
@@ -66,15 +66,19 @@ and any keypress in a wrapped terminal cancels a pending fire. Claude
 re-verifies at fire time against its newest transcript entry for the cwd;
 OpenCode cancels if substantial new output arrived since the notice.
 Neither has Codex's exact session-file re-verification.
-`--at` and tray `--send-test` are explicit manual overrides.
+`--at` and tray `--send-test` are explicit manual overrides (`--at`
+still skips on positive evidence the session already resumed — see
+Notes).
 
 **No infinite continue**, even if the session doesn't resume after a send:
 exactly one send per limit episode (unified across detection sources),
-output-triggered sends then lock out for 1 hour (cleared early when the
-session file shows uncapped), a hard cap of 200 sends per wrapper run, and
-a one-shot check 180s after a session-file send that *notifies* "still
-stopped — not retrying" instead of resending. Next legitimate window
-(new `resets_at`) re-arms normally.
+including stops with no `resets_at` — those re-arm only after the session
+shows resumed/uncapped again, so a failed send that re-stops cannot loop
+hourly. Output-triggered sends lock out for 1 hour (cleared early when
+the session file shows uncapped), there is a hard cap of 200 sends per
+wrapper run, and a one-shot check 180s after a session-file send
+*notifies* "still stopped — not retrying" instead of resending. Next
+legitimate window (new `resets_at`) re-arms normally.
 
 Fire time = reset + `random(180, 600)` seconds by default. Override with
 `--min-delay-seconds` / `--max-delay-seconds`.
@@ -84,7 +88,7 @@ Fire time = reset + `random(180, 600)` seconds by default. Override with
 ```bash
 ./continue-agent -- codex --yolo
 ./continue-agent --min-delay-seconds 60 --max-delay-seconds 120 -- claude
-./continue-agent --at 23:14 -- codex        # also fire at a known clock time
+./continue-agent --at 23:14 -- codex        # also fire at a known clock time (early typing still re-arms it; see Notes)
 ./continue-agent --no-session-file -- codex # output-text detection only
 ```
 
@@ -120,7 +124,9 @@ Top-bar icon shows state: `emblem-ok` + next-fire time label when enabled,
   processes and `opencode serve`/daemons are excluded). Unwrapped
   scheduling exists only for Codex (exact `resets_at`); wrap Claude/
   OpenCode launches through `continue-agent` for their output-text
-  detection, and Desktop delivery is focused-window typing only.
+  detection. Codex GUI is scheduled automatically like Codex CLI
+  (socket, below); other Desktop apps deliver via focused-window
+  typing only (explicit `--send-test`).
 - **Windows** — choose which app window takes input, per window:
   - *Wrapped* agents (launched via `continue-agent`): check = armed to
     receive `continue` through its pty (`targets.json` by wrapper pid).
@@ -138,26 +144,26 @@ Top-bar icon shows state: `emblem-ok` + next-fire time label when enabled,
        `dev.tty.legacy_tiocsti=1` — and on kernel 7.0 here it *still*
        EPERMs for non-ancestor processes: ptrace-relation to the pts
        owner is required, so only the agent's own shell can inject);
-    3. focused-window typing (`ydotool`/built-in uinput), engaged
-       **automatically** when exact methods fail, but only after AT-SPI
-       verifies the target window actually has focus (re-verified just
-       before typing and again before Enter; warn + defer 30s, up to 3x,
-       otherwise abort), the session is unlocked, and the text is typable
-       on the current layout. Kill switch: config
-       `"focused_typing": false` / `--no-focused-typing`. This gate
-       matches the AT-SPI app pid, so it can only pass for GUI apps whose
-       pid owns the window; terminal CLI agents (window owner = terminal
-       emulator, tab ambiguous) rely on socket/TIOCSTI.
-    If no path works it logs/notifies a failure instead of typing
+    There is deliberately **no automatic focused-window fallback** at
+    fire time: scheduled targets are Codex CLI (pts; the AT-SPI gate
+    matches the terminal emulator, not the tab) or Codex GUI (a known
+    exact thread), so focused typing (`ydotool`/built-in uinput) is
+    only ever used by explicit `--send-test`, gated on AT-SPI verifying
+    an ACTIVE frame for the target pid (re-verified before typing and
+    again before Enter), unlocked session, and layout-typable text.
+    Kill switch: config `"focused_typing": false` /
+    `--no-focused-typing`.
+    If no exact path works it logs/notifies a failure instead of typing
     somewhere random. Agents with no pts (daemons/helpers) are not
-    listed (OpenCode Desktop excepted: GUI, focused paths only).
+    listed (OpenCode Desktop excepted: GUI, send-test only).
     Wrapped mode (pty) is unaffected by all of this — it remains the
     primary delivery path, with the socket used first for Codex.
     Codex GUI shares the Codex app-server socket (exact-thread delivery,
     scheduled automatically like Codex CLI). Claude GUI/OpenCode Desktop
     have no automatic schedule source: they deliver only via explicit
-    `--send-test`. Focused typing is **on by default** (AT-SPI-gated,
-    with a 10s warning delay on the tray path; kill switch above).
+    `--send-test`. Focused typing (send-test only) is **on by default**
+    (AT-SPI-gated, with a 10s warning delay on the tray path; kill
+    switch above).
     Their embedded CLIs also have native auto-continue upstream.
 
 The tray also **auto-restarts itself** whenever `continue-tray` or
@@ -202,34 +208,70 @@ Notes:
   except via the tray's unwrapped mode above or the fallback below.
 - Cancel-on-type: any keypress while a fire is pending cancels it (the keypress
   still reaches the agent). This prevents double-`continue` if you resume by hand.
+  Exception: an `--at` fire more than 2 minutes away re-arms automatically
+  after early typing (explicit clock times survive typing your first
+  prompt); within 2 minutes of the `--at` time, a cancel sticks. At fire
+  time `--at` skips only on positive evidence the session already
+  resumed (or a different window, or an episode already sent): with no
+  evidence either way — shared cwd, pre-launch rollout — it sends. An
+  early NORESET guess that failed does not destroy the `--at`.
+- Unsent draft: if text (2+ chars) sits half-typed in the input box at fire
+  time, the send defers in 60s steps (up to 6) instead of appending after
+  your text. A single stray keypress (e.g. an approval `1`/`y`) does not
+  count as a draft. If a real draft survives 6 defers the send is dropped
+  with a notification — send `continue` yourself when ready.
 - Repeated 5h limits re-arm automatically (weekly-only caps don't trigger).
 - Keep the machine awake; after a suspend the wall-clock fire happens on wake.
 
 ## Fallback: agent already running in a window
 
-Quit Codex in that window (`/quit`), then in the same shell:
+Quit Codex in that window (`/quit`), then run this whole block in the
+same shell (the subshell keeps its `exit` from closing your shell):
 
 ```bash
+(
 r=$(python3 -c '
-import glob,json,os
+import glob,json,os,time
 fs=sorted(glob.glob(os.path.expanduser("~/.codex/sessions/**/rollout-*.jsonl"),recursive=True),key=os.path.getmtime,reverse=True)
 for p in fs:
-    lines=open(p).read().splitlines()
+    try: lines=open(p).read().splitlines()
+    except OSError: continue
     if not lines: continue
-    meta=json.loads(lines[0]).get("payload") or {}
+    try: meta=json.loads(lines[0]).get("payload") or {}
+    except ValueError: continue
     if (meta.get("cwd") or os.getcwd()) != os.getcwd(): continue
+    # newest cwd-matching session only: decide from this file alone
+    prim=None; stopped=False; decided=False
     for line in reversed(lines):
-        pl=json.loads(line).get("payload") or {}
+        try: pl=json.loads(line).get("payload") or {}
+        except ValueError: continue
+        if not isinstance(pl,dict): continue
+        if not decided and pl.get("type")=="task_complete":
+            err=pl.get("error")
+            info=err.get("codex_error_info") if isinstance(err,dict) else err
+            stopped = info=="usage_limit_exceeded"; decided=True
         rl=pl.get("rate_limits") or {}
-        prim=rl.get("primary") or {}
-        if (prim.get("used_percent") or 0)>=100 and prim.get("resets_at"):
-            print(prim["resets_at"]); raise SystemExit
+        pr=rl.get("primary") if isinstance(rl,dict) else None
+        if prim is None and isinstance(pr,dict) and pr.get("resets_at"):
+            prim=pr
+        if decided and prim is not None: break
+    used=prim.get("used_percent") if prim else None
+    capped = stopped or (isinstance(used,(int,float)) and used>=100)
+    resets=prim.get("resets_at") if prim else None
+    if capped and isinstance(resets,(int,float)) and resets>time.time():
+        print(int(resets))
+    break
 ')
 [ -n "$r" ] || { echo "no capped Codex session found for this cwd"; exit 1; }
 d=$((180 + RANDOM % 421)); s=$((r + d - $(date +%s))); [ $s -lt 5 ] && s=5
 echo "resuming in ${s}s"
 sleep $s; codex resume --last "continue"
+)
 ```
+
+Only the newest session for this cwd is consulted (an older capped
+file cannot trigger an immediate resume), and its reset must still be
+in the future.
 
 This waits until `resets_at` + random 3–10 min, then reopens the last Codex
 session (same cwd) and sends `continue` as its initial prompt.
@@ -240,7 +282,7 @@ session (same cwd) and sends `continue` as its initial prompt.
 python3 -m unittest discover -s tests -v
 ```
 
-89 tests: time/session parsers, 5h-only gating, no-infinite-send guarantees, delay bounds, per-app classification/config, socket-delivery logic, tray fire-path delivery/retry/stale-target,
+134 tests: time/session parsers, 5h-only gating, no-infinite-send guarantees, delay bounds, per-app classification/config, socket-delivery logic, tray fire-path delivery/retry/stale-target,
 tray state/targets/agent detection, TIOCSTI/uinput graceful failure, plus
 integration tests driving the wrapper and a fake agent through real ptys
 (auto-fire at reset, cancel-on-input, tray disable/enable, per-window and

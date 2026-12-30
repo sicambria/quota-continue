@@ -268,7 +268,7 @@ class TrayStateTests(unittest.TestCase):
             ct.save_tray_state(td, {424242: {1700003600}})
             self.assertEqual(ct.load_tray_state(td),
                              {"seen_resets": {"424242": [1700003600]},
-                              "schedules": []})
+                              "schedules": [], "noreset_cwd": {}})
             nonce = ct.write_send_request(td, 424242)
             req = ct.load_send_request(td)
             self.assertEqual(req["pid"], 424242)
@@ -650,6 +650,7 @@ class TrayStateTests(unittest.TestCase):
             self.assertIn(sentinel, _seen)
             self.assertTrue(any(str(s).startswith("__noreset_lock__:")
                                 for s in _seen))
+            self.assertIn("__noreset_blocked__", _seen)  # M2 latch
 
     def test_poll_noreset_lockout_second_stop(self):
         import types
@@ -674,12 +675,322 @@ class TrayStateTests(unittest.TestCase):
                 ct._poll_unwrapped(ctx, state, [agent], 2000.0)
             self.assertNotIn(4242, schedules)  # locked out despite new key
 
+    def test_poll_noreset_blocked_until_resumed(self):
+        # M2: latch aged past the 1h lockout still blocks a new stop
+        # key until poll observes the session uncapped (None).
+        import types
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "codex", "tty": "/dev/pts/9",
+                 "comm": "codex", "cwd": "/w", "starttime": "99"}
+        holder = {"v": "__usage_noreset__:99999"}
+        stub = types.SimpleNamespace(
+            USAGE_NORESET="__usage_noreset__",
+            find_codex_resumed=lambda *a, **k: True,
+            find_codex_reset=lambda *a, **k: holder["v"])
+        with tempfile.TemporaryDirectory() as td:
+            schedules = {}
+            seen = {"4242:99": {"__noreset_blocked__",
+                                "__noreset_lock__:100"}}
+            ctx = types.SimpleNamespace(
+                ca=stub, schedules=schedules, seen_resets=seen,
+                last_poll=[0.0], state_dir=td, sessions_dir=td,
+                min_delay=180, max_delay=600, cwd_multi_warned={},
+                gui_probe={"thread": None, "box": None})
+            state = {"enabled": True, "apps": {},
+                     "targets": {"unwrapped:4242:99": True},
+                     "instances": []}
+            with mock.patch.object(ct, "notify", lambda *a: None):
+                ct._poll_unwrapped(ctx, state, [agent], 100000.0)
+                self.assertNotIn(4242, schedules)  # latch, not lockout
+                holder["v"] = None
+                ctx.last_poll[0] = 0.0
+                ct._poll_unwrapped(ctx, state, [agent], 100010.0)
+                self.assertNotIn("__noreset_blocked__",
+                                 seen.get("4242:99", set()))
+                holder["v"] = "__usage_noreset__:99999"
+                ctx.last_poll[0] = 0.0
+                ct._poll_unwrapped(ctx, state, [agent], 100020.0)
+            self.assertIn(4242, schedules)
+
+    def test_gui_probe_prefers_rollout_reset(self):
+        # M3: rollout resets_at wins over the account RPC reset (which
+        # belongs to the next window when probed after the reset).
+        import types
+
+        class FakeClient:
+            def call(self, method, params):
+                return {"rateLimits": {"primary": {"resetsAt": 9999}}}
+
+            def close(self):
+                pass
+
+        def mk_stub(rollout):
+            return types.SimpleNamespace(
+                CodexSocket=lambda: FakeClient(),
+                _stopped_candidates=lambda call, cwd, **k: (
+                    ["t1"], False, {"cwd": "/w",
+                                    "path": "/rollout/x.jsonl"}),
+                reset_from_rollout_file=lambda path: rollout,
+                find_codex_reset=lambda sd, cwd: rollout)
+
+        with tempfile.TemporaryDirectory() as td:
+            box = {}
+            ct._gui_probe_worker(mk_stub(1111), "/sess", td, 4242, "99",
+                                 box)
+            self.assertEqual(box["resets"], 1111)
+            self.assertEqual(box["thread_id"], "t1")
+            box = {}
+            ct._gui_probe_worker(
+                mk_stub("__usage_noreset__:5"), "/sess", td, 4242, "99",
+                box)
+            self.assertEqual(box["resets"], 9999)  # RPC fallback
+
+    def test_normalize_global_delays_one_sided(self):
+        # L1: tray CLI --min-delay-seconds 900 alone means 900-900.
+        self.assertEqual(ct._normalize_global_delays(900, None),
+                         (900, 900))
+        self.assertEqual(ct._normalize_global_delays(None, 60), (60, 60))
+        self.assertEqual(ct._normalize_global_delays(None, None),
+                         (180, 600))
+        self.assertEqual(ct._normalize_global_delays(600, 180),
+                         (180, 600))
+
+    def test_send_test_gui_thread_skips_focused(self):
+        # S1: with a known GUI thread, focused typing is refused.
+        import types
+        import unittest.mock as mock
+
+        class FakeClient:
+            def call(self, method, params):
+                return {}
+
+            def close(self):
+                pass
+
+        stub = types.SimpleNamespace(
+            CodexSocket=lambda: FakeClient(),
+            _stopped_candidates=lambda call, cwd, **k: (
+                ["t-gui"], False, {"cwd": "/w"}),
+            find_codex_reset=lambda *a, **k: 1700003600)
+        agent = {"pid": 4242, "app": "codex-desktop", "tty": "",
+                 "comm": "codex-desktop", "cwd": "/w", "starttime": "99"}
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(ct, "unwrapped_agents",
+                                   return_value=[agent]), \
+                    mock.patch.object(ct, "_ca", return_value=stub), \
+                    mock.patch.object(ct, "deliver_exact", autospec=True,
+                                      return_value=None), \
+                    mock.patch.object(ct, "_window_focused",
+                                      return_value=True), \
+                    mock.patch.object(ct, "deliver_focused",
+                                      return_value="uinput-focused") as df:
+                res = ct.execute_send_test(td, 4242, focused_ok=True)
+            self.assertIsNone(res["method"])
+            df.assert_not_called()
+            self.assertIn("GUI thread", res.get("focused_skipped", ""))
+
+    def test_fire_due_gui_thread_skips_focused(self):
+        # S1: fire path must not fall back to focused typing when the
+        # exact GUI thread is known and the socket said not_sent_safe.
+        import types
+        import time
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "codex-desktop", "tty": "",
+                 "comm": "codex-desktop", "cwd": "/w", "starttime": "99"}
+        stub = types.SimpleNamespace(
+            find_codex_reset=lambda *a, **k: 1700003600,
+            codex_socket_deliver_default=lambda *a, **k: (
+                "not_sent_safe", "x"))
+        with tempfile.TemporaryDirectory() as td:
+            schedules = {4242: {"fire": 100.0, "agent": agent,
+                                "resets": 1700003600,
+                                "thread_id": "t-gui", "thread_cwd": "/w"}}
+            ctx = self._fire_ctx(td, schedules, stub)
+            state = {"enabled": True, "apps": {}, "focused_typing": True,
+                     "targets": {"unwrapped:4242:99": True}}
+            with mock.patch.object(ct, "unwrapped_agents",
+                                   return_value=[agent]), \
+                    mock.patch.object(ct, "notify", lambda *a: None), \
+                    mock.patch.object(ct, "deliver_exact", autospec=True,
+                                      return_value=None), \
+                    mock.patch.object(ct, "_window_focused",
+                                      return_value=True), \
+                    mock.patch.object(ct, "deliver_focused",
+                                      return_value="uinput-focused") as df:
+                ct._fire_due(ctx, state, 200.0)
+                for _ in range(50):
+                    if 4242 not in schedules:
+                        break
+                    time.sleep(0.05)
+                    ct._fire_due(ctx, state, 201.0)
+            df.assert_not_called()
+
+    def test_poll_gui_no_stopped_thread_clears_latch(self):
+        # R3-3 (GUI): no stopped thread found is NOT enough (our own
+        # failing turn is merely active): the latch clears only on
+        # positive rollout evidence for the recorded thread cwd, and
+        # never on a failed probe.
+        import types
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "codex-desktop", "tty": "",
+                 "comm": "codex-desktop", "cwd": "/w", "starttime": "99"}
+        holder = {"resumed": False}
+        stub = types.SimpleNamespace(
+            USAGE_NORESET="__usage_noreset__",
+            resumed_evidence_from_rollout_file=(
+                lambda path: holder["resumed"]),
+            find_codex_resumed=lambda *a, **k: False,
+            find_codex_reset=lambda *a, **k: None)
+        with tempfile.TemporaryDirectory() as td:
+            seen = {"4242:99": {"__noreset_blocked__"}}
+            box = {"pid": 4242, "starttime": "99", "thread_id": None,
+                   "thread_cwd": None, "resets": None,
+                   "probe_failed": False, "ambiguous": False}
+            ctx = types.SimpleNamespace(
+                ca=stub, schedules={}, seen_resets=seen,
+                last_poll=[0.0], state_dir=td, sessions_dir=td,
+                min_delay=180, max_delay=600, cwd_multi_warned={},
+                gui_probe={"thread": None, "box": box},
+                noreset_cwd={4242: {"cwd": "/w",
+                                    "path": "/rollout/x.jsonl"}})
+            state = {"enabled": True, "apps": {},
+                     "targets": {"unwrapped:4242:99": True},
+                     "instances": []}
+            with mock.patch.object(ct, "notify", lambda *a: None):
+                ct._poll_unwrapped(ctx, state, [agent], 1000.0)
+            self.assertIn("__noreset_blocked__", seen["4242:99"])
+            holder["resumed"] = True
+            ctx.gui_probe["box"] = box  # poll consumed it last tick
+            ctx.last_poll[0] = 0.0
+            with mock.patch.object(ct, "notify", lambda *a: None):
+                ct._poll_unwrapped(ctx, state, [agent], 2000.0)
+            self.assertNotIn("__noreset_blocked__",
+                             seen.get("4242:99", set()))
+            seen["4242:99"].add("__noreset_blocked__")
+            box["probe_failed"] = True
+            ctx.gui_probe["box"] = box
+            ctx.last_poll[0] = 0.0
+            with mock.patch.object(ct, "notify", lambda *a: None):
+                ct._poll_unwrapped(ctx, state, [agent], 3000.0)
+            self.assertIn("__noreset_blocked__", seen["4242:99"])
+
+    def test_fire_due_gui_reverify_uses_thread_path(self):
+        # R3-4: fire-time reverify reads the thread's own rollout
+        # file; a newer same-cwd session must not veto the send.
+        import types
+        import time
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "codex-desktop", "tty": "",
+                 "comm": "codex-desktop", "cwd": "/w", "starttime": "99"}
+        calls = []
+
+        def _sock(*a, **k):
+            calls.append(1)
+            return ("sent", "t-gui")
+
+        stub = types.SimpleNamespace(
+            find_codex_reset=lambda *a, **k: 9999999998,
+            reset_from_rollout_file=lambda path: 1700003600,
+            codex_socket_deliver_default=_sock)
+        with tempfile.TemporaryDirectory() as td:
+            schedules = {4242: {"fire": 100.0, "agent": agent,
+                                "resets": 1700003600,
+                                "thread_id": "t-gui", "thread_cwd": "/w",
+                                "thread_path": "/rollout/x.jsonl"}}
+            ctx = self._fire_ctx(td, schedules, stub)
+            state = {"enabled": True, "apps": {}, "focused_typing": False,
+                     "targets": {"unwrapped:4242:99": True}}
+            with mock.patch.object(ct, "unwrapped_agents",
+                                   return_value=[agent]), \
+                    mock.patch.object(ct, "notify", lambda *a: None):
+                ct._fire_due(ctx, state, 200.0)
+                for _ in range(50):
+                    if 4242 not in schedules:
+                        break
+                    time.sleep(0.05)
+                    ct._fire_due(ctx, state, 201.0)
+            self.assertEqual(calls, [1])  # socket send happened
+            self.assertNotIn(4242, schedules)
+
+    def test_tray_state_persists_noreset_cwd(self):
+        # R4-L1: GUI latch evidence survives a tray restart.
+        with tempfile.TemporaryDirectory() as td:
+            ct.save_tray_state(td, {}, {},
+                               noreset_cwd={4242: {"cwd": "/w",
+                                                   "path": "/r/x"}})
+            got = ct.load_tray_state(td).get("noreset_cwd")
+            self.assertEqual(got, {"4242": {"cwd": "/w",
+                                            "path": "/r/x"}})
+            self.assertEqual(ct.classify_app(
+                "codex", "codex mcp-server", True), None)
+            self.assertEqual(ct.classify_app(
+                "codex", "codex app-server", True), None)
+            self.assertEqual(ct.classify_app(
+                "codex", "codex --yolo", True), "codex")
+            # R5-R5: prompt words are not subcommands
+            self.assertEqual(ct.classify_app(
+                "codex", "codex fix the mcp-server crash", True),
+                "codex")
+            # R6-2: option values are not the subcommand either
+            # (Codex Desktop bundle form must stay excluded).
+            self.assertEqual(ct.classify_app(
+                "codex",
+                "codex -c features.code_mode_host=true app-server",
+                True), None)
+            self.assertEqual(ct.classify_app(
+                "codex", "codex -c x=1 fix the mcp-server crash", True),
+                "codex")
+
+    def test_poll_gui_thread_found_clears_latch_by_path(self):
+        # R5-R4: probe found the thread but no reset: latch evidence
+        # comes from the thread's own rollout path, not cwd peers.
+        import types
+        import unittest.mock as mock
+        agent = {"pid": 4242, "app": "codex-desktop", "tty": "",
+                 "comm": "codex-desktop", "cwd": "/w", "starttime": "99"}
+        holder = {"resumed": False}
+        stub = types.SimpleNamespace(
+            USAGE_NORESET="__usage_noreset__",
+            resumed_evidence_from_rollout_file=(
+                lambda path: holder["resumed"]),
+            find_codex_resumed=lambda *a, **k: False,
+            find_codex_reset=lambda *a, **k: None)
+        with tempfile.TemporaryDirectory() as td:
+            seen = {"4242:99": {"__noreset_blocked__"}}
+            box = {"pid": 4242, "starttime": "99", "thread_id": "t1",
+                   "thread_cwd": "/w", "thread_path": "/rollout/x.jsonl",
+                   "resets": None, "probe_failed": False,
+                   "ambiguous": False}
+            ctx = types.SimpleNamespace(
+                ca=stub, schedules={}, seen_resets=seen,
+                last_poll=[0.0], state_dir=td, sessions_dir=td,
+                min_delay=180, max_delay=600, cwd_multi_warned={},
+                gui_probe={"thread": None, "box": box},
+                noreset_cwd={4242: {"cwd": "/w",
+                                    "path": "/rollout/x.jsonl"}})
+            state = {"enabled": True, "apps": {},
+                     "targets": {"unwrapped:4242:99": True},
+                     "instances": []}
+            with mock.patch.object(ct, "notify", lambda *a: None):
+                ct._poll_unwrapped(ctx, state, [agent], 1000.0)
+            self.assertIn("__noreset_blocked__", seen["4242:99"])
+            holder["resumed"] = True
+            ctx.gui_probe["box"] = box
+            ctx.last_poll[0] = 0.0
+            with mock.patch.object(ct, "notify", lambda *a: None):
+                ct._poll_unwrapped(ctx, state, [agent], 2000.0)
+            self.assertNotIn("__noreset_blocked__",
+                             seen.get("4242:99", set()))
+
     def test_deliver_no_method_available(self):
         import shutil
         if shutil.which("ydotool") or os.access("/dev/uinput", os.W_OK):
             self.skipTest("a focused-window method exists on this host; "
                           "refusing to fire real keystrokes in tests")
-        self.assertIsNone(ct.deliver_to_window("/dev/pts/nonexistent", "x"))
+        # L6: deliver_to_window deleted (typed without a focus check);
+        # exact delivery alone returns None here.
+        self.assertIsNone(
+            ct.deliver_exact("/dev/pts/nonexistent", "x"))
 
 
 if __name__ == "__main__":
