@@ -528,8 +528,11 @@ def classify_app(comm, cmdline, has_pts):
         # `codex -c features.code_mode_host=true app-server` (the
         # Desktop bundle form) still reads as the app-server daemon.
         _sub = None
-        _opts_with_val = {"-c", "--config", "-m", "--model",
-                          "-p", "--profile"}
+        # (cl is lowercased: "-c" also covers -C/--cd.)
+        _opts_with_val = {"-c", "--config", "--cd", "-m", "--model",
+                          "-p", "--profile", "-s", "--sandbox", "-a",
+                          "--ask-for-approval", "-i", "--image",
+                          "--add-dir", "--enable", "--disable"}
         _rest = iter(parts[1:])
         for _t in _rest:
             if _t == "--":
@@ -541,9 +544,9 @@ def classify_app(comm, cmdline, has_pts):
                 continue
             _sub = _t
             break
-        if "codex-code-mode" in base or _sub in ("app-server",
-                                                 "mcp-server"):
-            return None  # daemon/host process, no window
+        if "codex-code-mode" in base or _sub in (
+                "app-server", "mcp-server", "exec", "e"):
+            return None  # daemon/host/headless run, no window
         if not has_pts and ("codex-app" in cl or "codex-desktop" in cl
                             or ".asar" in cl):
             return "codex-desktop"
@@ -1099,7 +1102,8 @@ def load_tray_state(state_dir):
 
 def save_tray_state(state_dir, seen_resets, schedules=None,
                     noreset_cwd=None):
-    _atomic_json(os.path.join(state_dir, "tray-state.json"), {
+    path = os.path.join(state_dir, "tray-state.json")
+    data = {
         "seen_resets": {str(k): sorted(
             v, key=lambda x: (0, x, "") if isinstance(x, (int, float))
             else (1, 0, str(x))) for k, v in seen_resets.items()},
@@ -1117,7 +1121,14 @@ def save_tray_state(state_dir, seen_resets, schedules=None,
         # restart (the latch itself is persisted in seen_resets).
         "noreset_cwd": {str(k): v for k, v in
                         (noreset_cwd or {}).items()},
-    })
+    }
+    try:
+        with open(path) as f:
+            if f.read() == json.dumps(data):
+                return  # called every second: skip no-op writes
+    except (OSError, ValueError):
+        pass
+    _atomic_json(path, data)
 
 
 def write_send_request(state_dir, pid):
@@ -1283,6 +1294,11 @@ def _gui_probe_worker(ca, sessions_dir, state_dir, pid, starttime, box):
             if isinstance(rollout, (int, float)) \
                     and not isinstance(rollout, bool):
                 resets = rollout
+            elif rollout is not None \
+                    and limits.get("ordinaryUsageAllowed") is True:
+                # Already reset: the RPC epoch is the NEXT window's end
+                # and would delay this send by ~5h.
+                resets = rollout
             else:
                 resets = prim.get("resetsAt") or rollout
             box.update(pid=pid, starttime=starttime, resets=resets,
@@ -1297,8 +1313,72 @@ def _gui_probe_worker(ca, sessions_dir, state_dir, pid, starttime, box):
                    probe_failed=True, ambiguous=False)
 
 
-def _seen_key(agent):
+def _seen_key(agent, thread_id=None):
+    """Handled-episode key. Codex CLI episodes belong to a thread: the
+    limit is account-wide, so two windows often stop at the same reset."""
+    if thread_id and agent.get("app") == "codex":
+        return f"thread:{thread_id}"
     return f"{agent['pid']}:{agent.get('starttime') or 0}"
+
+
+def _agent_armed(state_dir, targets, agent):
+    _exp = explicit_target_armed(
+        targets, unwrapped_key(agent["pid"], agent.get("starttime")),
+        f"unwrapped:{agent['pid']}")
+    return _exp if _exp is not None else identity_armed(
+        state_dir, agent.get("app"), agent.get("cwd"))
+
+
+def _cli_windows(agents, cwd):
+    """Unwrapped Codex CLI windows open in cwd."""
+    return [a for a in agents
+            if a.get("app") == "codex" and a.get("cwd") == cwd]
+
+
+def _window_armed(state_dir, targets, agent, agents):
+    """A thread cannot be traced back to its window, so windows sharing a
+    cwd are armed only together: a disarmed one must never get input."""
+    group = _cli_windows(agents, agent.get("cwd")) \
+        if agent.get("app") == "codex" else []
+    return all(_agent_armed(state_dir, targets, a)
+               for a in (group or [agent]))
+
+
+def _already_handled(seen, resets, now):
+    """True if this limit episode must not be scheduled (again)."""
+    if isinstance(resets, str):
+        # NORESET stop: same episode, a failed send awaiting positive
+        # resume evidence (M2), or the 1h lockout after an attempt (#1).
+        return resets in seen or "__noreset_blocked__" in seen or any(
+            isinstance(s, str) and s.startswith("__noreset_lock__:")
+            and s.rsplit(":", 1)[-1].isdigit()
+            and now - int(s.rsplit(":", 1)[-1]) < 3600 for s in seen)
+    return any(isinstance(s, (int, float)) and abs(resets - s) <= 180
+               for s in seen)
+
+
+def _stopped_cli_threads(ctx, agents, cwd, now):
+    """Limit-stopped threads among the newest ones in cwd, one per window
+    open there. A thread left behind with /new drops out of this list."""
+    group = _cli_windows(agents, cwd)
+    epochs = [proc_start_epoch(a.get("starttime")) for a in group]
+    return ctx.ca.find_stopped_threads(
+        ctx.sessions_dir, cwd, windows=len(group),
+        min_mtime=min(epochs) - 5 if epochs and all(epochs) else None,
+        now=now)
+
+
+def _clear_cli_latches(ctx):
+    """Drop a CLI thread's NORESET latch once its own rollout shows
+    POSITIVE evidence that it resumed (M2/N2)."""
+    latches = getattr(ctx, "noreset_cwd", None) or {}
+    for pid, entry in list(latches.items()):
+        skey = entry.get("skey") if isinstance(entry, dict) else None
+        if not skey or not entry.get("path"):
+            continue
+        if ctx.ca.resumed_evidence_from_rollout_file(entry["path"]):
+            ctx.seen_resets.get(skey, set()).discard("__noreset_blocked__")
+            latches.pop(pid, None)
 
 
 def _poll_unwrapped(ctx, state, agents, now):
@@ -1309,12 +1389,7 @@ def _poll_unwrapped(ctx, state, agents, now):
     targets = state["targets"]
 
     def _armed(agent):
-        _exp = explicit_target_armed(
-            targets,
-            unwrapped_key(agent["pid"], agent.get("starttime")),
-            f"unwrapped:{agent['pid']}")
-        return _exp if _exp is not None else identity_armed(
-            ctx.state_dir, agent.get("app"), agent.get("cwd"))
+        return _window_armed(ctx.state_dir, targets, agent, agents)
 
     live = {a["pid"]: a for a in agents}
     for pid in list(ctx.schedules):
@@ -1323,7 +1398,11 @@ def _poll_unwrapped(ctx, state, agents, now):
         if agent is None or not _armed(agent) \
                 or agent.get("starttime") != sched_agent.get("starttime") \
                 or agent.get("cwd") != sched_agent.get("cwd") \
-                or agent.get("tty") != sched_agent.get("tty"):
+                or agent.get("tty") != sched_agent.get("tty") \
+                or (agent.get("app") == "codex"
+                    and not ctx.schedules[pid].get("thread_id")):
+            # (last: saved by an older version without a thread binding;
+            # rescheduled below with one)
             _ev = ctx.schedules[pid].get("cancel_event")  # stop worker (#6)
             if _ev is not None:
                 _ev.set()
@@ -1333,28 +1412,32 @@ def _poll_unwrapped(ctx, state, agents, now):
                                 getattr(ctx, "noreset_cwd", None))
         return
     cfg = read_config(ctx.state_dir)
-    # Refuse to schedule when several Codex windows share one cwd:
-    # session matching is by cwd, so any of them could fire.
-    cwd_counts = {}
+    # A wrapped Codex in the same cwd reacts to its own output, so sending
+    # to a thread that may be its own could send twice (H6): refuse.
+    wrapped_cwds = {i.get("cwd") for i in state.get("instances") or []
+                    if i.get("app") in CODEX_KINDS}
+    refused = {}
     for a in agents:
-        if a.get("app") in CODEX_KINDS:
-            cwd_counts[a.get("cwd")] = cwd_counts.get(a.get("cwd"), 0) + 1
-    # A wrapped Codex session in the same cwd makes cwd matching
-    # ambiguous for unwrapped agents too (H6): count it as well.
-    for inst in state.get("instances") or []:
-        if inst.get("app") in CODEX_KINDS and inst.get("cwd"):
-            c = inst["cwd"]
-            cwd_counts[c] = cwd_counts.get(c, 0) + 1
-    multi_cwds = {c for c, n in cwd_counts.items() if n > 1}
-    for c in multi_cwds:
-        if not ctx.cwd_multi_warned.get(c):
-            ctx.cwd_multi_warned[c] = True
+        c = a.get("cwd")
+        if a.get("app") != "codex" or not c:
+            continue
+        if c in wrapped_cwds:
+            refused[c] = "a wrapped Codex shares this directory"
+        elif not _armed(a) and any(
+                _agent_armed(ctx.state_dir, targets, w)
+                for w in _cli_windows(agents, c)):
+            refused[c] = "another Codex window there is disarmed"
+    for c, why in refused.items():
+        if ctx.cwd_multi_warned.get(c) != why:
+            ctx.cwd_multi_warned[c] = why
             tray_log(ctx.state_dir,
-                     f"multiple Codex windows in {c}: not scheduling "
-                     f"(ambiguous cwd matching)")
+                     f"Codex windows in {c}: not scheduling ({why})")
     for c in list(ctx.cwd_multi_warned):
-        if c not in multi_cwds:
+        if c not in refused:
             ctx.cwd_multi_warned.pop(c, None)
+    _clear_cli_latches(ctx)
+    gui_count = sum(a.get("app") == "codex-desktop" for a in agents)
+    stopped = {}  # cwd -> stopped CLI threads (one scan per cwd)
     for agent in agents:
         pid = agent["pid"]
         if not _armed(agent) or pid in ctx.schedules:
@@ -1364,7 +1447,9 @@ def _poll_unwrapped(ctx, state, agents, now):
         app = agent.get("app")
         if app not in CODEX_KINDS:
             continue  # only Codex exposes exact resets; wrap others
-        if agent.get("cwd") in multi_cwds:
+        if app == "codex-desktop" and gui_count > 1:
+            continue  # both would resolve to the same stopped thread
+        if app == "codex" and agent.get("cwd") in refused:
             continue
         skey = _seen_key(agent)
         thread_id = None
@@ -1431,12 +1516,23 @@ def _poll_unwrapped(ctx, state, agents, now):
                         getattr(ctx, "noreset_cwd", {}).pop(pid, None)
                 continue
         else:
-            if not agent["cwd"]:
+            cwd = agent.get("cwd")
+            if not cwd:
                 continue
-            epoch = proc_start_epoch(agent.get("starttime"))
-            resets = ctx.ca.find_codex_reset(
-                ctx.sessions_dir, agent["cwd"],
-                min_mtime=(epoch - 5) if epoch else None)
+            if cwd not in stopped:
+                stopped[cwd] = _stopped_cli_threads(ctx, agents, cwd, now)
+            taken = {s.get("thread_id") for s in ctx.schedules.values()}
+            # Episodes recorded per pid by versions before thread keys.
+            _legacy = ctx.seen_resets.get(skey, set())
+            thread_id, thread_path, resets = next(
+                (t for t in stopped[cwd] if t[0] not in taken
+                 and not _already_handled(
+                     ctx.seen_resets.get(f"thread:{t[0]}", set())
+                     | _legacy, t[2], now)),
+                (None, None, None))
+            if thread_id is None:
+                continue
+            skey = _seen_key(agent, thread_id)
         _noreset = ctx.ca is not None and \
             isinstance(resets, str) and \
             resets.startswith(getattr(ctx.ca, "USAGE_NORESET", "\0"))
@@ -1451,49 +1547,23 @@ def _poll_unwrapped(ctx, state, agents, now):
                 _by_path = getattr(
                     ctx.ca, "resumed_evidence_from_rollout_file", None)
                 _fn = getattr(ctx.ca, "find_codex_resumed", None)
-                if thread_path and _by_path is not None:
-                    # R5-R4: this thread's own rollout, not cwd peers.
-                    try:
+                try:
+                    if thread_path and _by_path is not None:
+                        # R5-R4: this thread's own rollout, not cwd peers.
                         _resumed = _by_path(thread_path)
-                    except Exception:
-                        _resumed = False
-                    if _resumed:
-                        _seen.discard("__noreset_blocked__")
-                        getattr(ctx, "noreset_cwd", {}).pop(pid, None)
-                elif _fn is None:
-                    _seen.discard("__noreset_blocked__")
-                else:
-                    _epoch = proc_start_epoch(agent.get("starttime")) \
-                        if app == "codex" else None
-                    try:
-                        _resumed = _fn(
+                    else:
+                        _resumed = _fn is None or _fn(
                             ctx.sessions_dir,
-                            thread_cwd or agent.get("cwd"),
-                            min_mtime=(_epoch - 5) if _epoch else None)
-                    except Exception:
-                        _resumed = False
-                    if _resumed:
-                        _seen.discard("__noreset_blocked__")
-                        getattr(ctx, "noreset_cwd", {}).pop(pid, None)
+                            thread_cwd or agent.get("cwd"))
+                except Exception:
+                    _resumed = False
+                if _resumed:
+                    _seen.discard("__noreset_blocked__")
+                    getattr(ctx, "noreset_cwd", {}).pop(pid, None)
             continue
         if isinstance(resets, str) and not _noreset:
             continue
-        if _noreset and "__noreset_blocked__" in \
-                ctx.seen_resets.get(skey, ()):
-            continue  # M2: failed NORESET send awaits a resumed turn
-        if _noreset and resets in ctx.seen_resets.get(skey, ()):
-            continue  # this stop episode already attempted (H-1)
-        if _noreset and any(
-                isinstance(s, str) and s.startswith("__noreset_lock__:")
-                and s.rsplit(":", 1)[-1].isdigit()
-                and now - int(s.rsplit(":", 1)[-1]) < 3600
-                for s in ctx.seen_resets.get(skey, ())):
-            continue  # NORESET send lockout: a new stop mtime must not loop (#1)
-        if isinstance(resets, (int, float)) and not \
-                isinstance(resets, bool) and any(
-                    isinstance(s, (int, float))
-                    and abs(resets - s) <= 180
-                    for s in ctx.seen_resets.get(skey, ())):
+        if _already_handled(ctx.seen_resets.get(skey, ()), resets, now):
             continue
         # ctx.seen_resets marked at send attempt (persisted via save below)
         lo, hi = app_delays(cfg, app, ctx.min_delay, ctx.max_delay)
@@ -1514,7 +1584,8 @@ def _poll_unwrapped(ctx, state, agents, now):
                           "thread_path": thread_path}
         tray_log(ctx.state_dir,
                  f"unwrapped pid {pid} scheduled at "
-                 f"{datetime.datetime.fromtimestamp(fire):%H:%M:%S}")
+                 f"{datetime.datetime.fromtimestamp(fire):%H:%M:%S}"
+                 + (f" (thread {thread_id})" if thread_id else ""))
         notify("continue-agent",
                f"Unwrapped {agent['comm']} (pid {pid}) will get "
                f"'{read_message(ctx.state_dir, app)}' "
@@ -1579,17 +1650,14 @@ def _fire_due(ctx, state, now):
         if now < fire:
             continue
         resets = sched.get("resets")
-        skey = f"{pid}:{(agent or {}).get('starttime') or 0}"
+        skey = _seen_key(agent, sched.get("thread_id"))
         # Stale-target recheck immediately before delivery: the
         # agent may have exited/been disarmed since the last 5s
         # prune, and a reused pts must never receive the text.
         _live = _live_agents.get(pid)
-        _exp = explicit_target_armed(
-            state.get("targets") or {},
-            unwrapped_key(pid, (agent or {}).get("starttime")),
-            f"unwrapped:{pid}")
-        _armed_now = _exp if _exp is not None else identity_armed(
-            ctx.state_dir, agent.get("app"), agent.get("cwd"))
+        _armed_now = _live is not None and _window_armed(
+            ctx.state_dir, state.get("targets") or {}, _live,
+            list(_live_agents.values()))
         if _live is None or not _armed_now \
                 or _live.get("starttime") != agent.get("starttime") \
                 or _live.get("cwd") != agent.get("cwd") \
@@ -1597,7 +1665,10 @@ def _fire_due(ctx, state, now):
             tray_log(ctx.state_dir,
                      f"pid {pid}: skipped send, target gone/disarmed/"
                      f"reused at fire time")
-            if isinstance(resets, (int, float)):
+            if isinstance(resets, (int, float)) \
+                    and not skey.startswith("thread:"):
+                # A thread may live in the window that is still open:
+                # leave its episode for poll to schedule again.
                 ctx.seen_resets.setdefault(skey, set()).add(resets)
             _ev = sched.get("cancel_event")
             if _ev is not None:
@@ -1618,13 +1689,13 @@ def _fire_due(ctx, state, now):
                 ctx.schedules.pop(pid, None)
                 continue
             _cwd = sched.get("thread_cwd") or agent.get("cwd")
-            if agent.get("app") == "codex":
-                _epoch = proc_start_epoch(agent.get("starttime"))
-                cur = ctx.ca.find_codex_reset(
-                    ctx.sessions_dir, _cwd,
-                    min_mtime=(_epoch - 5) if _epoch else None)
-            elif sched.get("thread_path") and getattr(
-                    ctx.ca, "reset_from_rollout_file", None) is not None:
+            if agent.get("app") == "codex" and sched.get("thread_id"):
+                # Not just this thread's file: it reads "stopped" forever
+                # after the user moved on with /new.
+                cur = next((t[2] for t in _stopped_cli_threads(
+                    ctx, list(_live_agents.values()), agent.get("cwd"), now)
+                    if t[0] == sched["thread_id"]), None)
+            elif sched.get("thread_path"):
                 # R3-4: verify against THIS thread's own rollout, not
                 # a newer same-cwd session's file.
                 cur = ctx.ca.reset_from_rollout_file(
@@ -1670,7 +1741,8 @@ def _fire_due(ctx, state, now):
                         except Exception:
                             _map = None
                     if _map is not None:
-                        _map[pid] = {"cwd": _tcwd,
+                        _map[pid] = {"cwd": _tcwd, "skey": skey if
+                                     agent.get("app") == "codex" else None,
                                      "path": sched.get("thread_path")}
             save_tray_state(ctx.state_dir, ctx.seen_resets, ctx.schedules,
                                 getattr(ctx, "noreset_cwd", None))
@@ -1762,7 +1834,16 @@ def _fire_due(ctx, state, now):
                 ctx.schedules.pop(pid, None)
                 continue
             # not_sent_safe: fall through to exact tiocsti below
-        if method is None:
+        _shared = agent.get("app") == "codex" and (
+            len(_cli_windows(_live_agents.values(), agent.get("cwd"))) > 1
+            or any(i.get("cwd") == agent.get("cwd")
+                   and i.get("app") in CODEX_KINDS
+                   for i in state.get("instances") or []))
+        if method is None and _shared:
+            # This pts may show a different thread: never type into it.
+            _SOCKET_LAST_ERROR[0] = f"{status}: {_detail}"[:200]
+            _TIOCSTI_LAST_ERROR[0] = "skipped: directory shared by windows"
+        elif method is None:
             try:
                 method = deliver_exact(
                     agent["tty"], msg, app=None,  # socket already tried

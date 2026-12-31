@@ -761,6 +761,9 @@ class ParseTests(unittest.TestCase):
             w.app_kind = "codex"
             w.cwd = td
             w.child_pid = 222
+            # GUI cwd means nothing; `e` is the headless exec alias
+            fake_pid(334, 1, "/opt/codex-desktop/codex-desktop", td)
+            fake_pid(335, 1, "codex\0e", td)
             self.assertFalse(w._foreign_codex_same_cwd(proc_root=proc))
             fake_pid(444, 111, "codex", td)          # unwrapped peer
             self.assertTrue(w._foreign_codex_same_cwd(proc_root=proc))

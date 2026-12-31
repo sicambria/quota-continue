@@ -47,8 +47,15 @@ writing "continue" to it works in a background tab on any Wayland compositor.
    (5-hour) window**: either `used_percent >= 100`, or the latest
    `task_complete` error is `usage_limit_exceeded` (real stops occur at
    95–99% or with no primary snapshot). Weekly-only caps don't trigger.
-   Two Codex sessions in the same cwd (wrapped or unwrapped) disable
-   session-file scheduling in both (cwd matching would be ambiguous).
+   Several *unwrapped* Codex windows in one directory are fine: the tray
+   looks at as many of the newest sessions there as windows are open, and
+   sends to each stopped session by its exact thread id (never by typing
+   into a terminal). This needs all of those windows armed, because a
+   session cannot be traced back to its window. If you leave a stopped
+   session with `/new`, it can still count among the newest ones.
+   When a *wrapped* session shares the directory with another Codex,
+   session-file scheduling pauses for both; the wrapper then relies on
+   its own terminal output.
    Codex writes the exact `resets_at` epoch there — e.g. the session capped
    today has `resets_at` epoch — the printed "try again at 11:14 PM"
    notice is that epoch truncated to the minute.

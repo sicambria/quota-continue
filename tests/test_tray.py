@@ -596,7 +596,7 @@ class TrayStateTests(unittest.TestCase):
                  "comm": "codex", "cwd": "/w", "starttime": "99"}
         stub = types.SimpleNamespace(
             USAGE_NORESET="__usage_noreset__",
-            find_codex_reset=lambda *a, **k: sentinel)
+            find_stopped_threads=lambda *a, **k: [("t1", "/r", sentinel)])
         with tempfile.TemporaryDirectory() as td:
             schedules, seen = {}, {}
             ctx = types.SimpleNamespace(
@@ -612,7 +612,7 @@ class TrayStateTests(unittest.TestCase):
                 self.assertIn(4242, schedules)
                 self.assertEqual(schedules[4242]["resets"], sentinel)
                 # attempt marked seen (as _fire_due does), schedule gone
-                seen.setdefault("4242:99", set()).add(sentinel)
+                seen.setdefault("thread:t1", set()).add(sentinel)
                 schedules.clear()
                 ctx.last_poll[0] = 0.0
                 ct._poll_unwrapped(ctx, state, [agent], 2000.0)
@@ -659,10 +659,11 @@ class TrayStateTests(unittest.TestCase):
                  "comm": "codex", "cwd": "/w", "starttime": "99"}
         stub = types.SimpleNamespace(
             USAGE_NORESET="__usage_noreset__",
-            find_codex_reset=lambda *a, **k: "__usage_noreset__:99999")
+            find_stopped_threads=lambda *a, **k: [
+                ("t1", "/r", "__usage_noreset__:99999")])
         with tempfile.TemporaryDirectory() as td:
             schedules = {}
-            seen = {"4242:99": {"__noreset_lock__:1900"}}
+            seen = {"thread:t1": {"__noreset_lock__:1900"}}
             ctx = types.SimpleNamespace(
                 ca=stub, schedules=schedules, seen_resets=seen,
                 last_poll=[0.0], state_dir=td, sessions_dir=td,
@@ -685,17 +686,21 @@ class TrayStateTests(unittest.TestCase):
         holder = {"v": "__usage_noreset__:99999"}
         stub = types.SimpleNamespace(
             USAGE_NORESET="__usage_noreset__",
-            find_codex_resumed=lambda *a, **k: True,
-            find_codex_reset=lambda *a, **k: holder["v"])
+            resumed_evidence_from_rollout_file=(
+                lambda path: holder["v"] is None),
+            find_stopped_threads=lambda *a, **k: [
+                ("t1", "/r", holder["v"])] if holder["v"] else [])
         with tempfile.TemporaryDirectory() as td:
             schedules = {}
-            seen = {"4242:99": {"__noreset_blocked__",
-                                "__noreset_lock__:100"}}
+            seen = {"thread:t1": {"__noreset_blocked__",
+                                  "__noreset_lock__:100"}}
             ctx = types.SimpleNamespace(
                 ca=stub, schedules=schedules, seen_resets=seen,
                 last_poll=[0.0], state_dir=td, sessions_dir=td,
                 min_delay=180, max_delay=600, cwd_multi_warned={},
-                gui_probe={"thread": None, "box": None})
+                gui_probe={"thread": None, "box": None},
+                noreset_cwd={4242: {"cwd": "/w", "path": "/r",
+                                    "skey": "thread:t1"}})
             state = {"enabled": True, "apps": {},
                      "targets": {"unwrapped:4242:99": True},
                      "instances": []}
@@ -706,7 +711,7 @@ class TrayStateTests(unittest.TestCase):
                 ctx.last_poll[0] = 0.0
                 ct._poll_unwrapped(ctx, state, [agent], 100010.0)
                 self.assertNotIn("__noreset_blocked__",
-                                 seen.get("4242:99", set()))
+                                 seen.get("thread:t1", set()))
                 holder["v"] = "__usage_noreset__:99999"
                 ctx.last_poll[0] = 0.0
                 ct._poll_unwrapped(ctx, state, [agent], 100020.0)
@@ -981,6 +986,261 @@ class TrayStateTests(unittest.TestCase):
                 ct._poll_unwrapped(ctx, state, [agent], 2000.0)
             self.assertNotIn("__noreset_blocked__",
                              seen.get("4242:99", set()))
+
+    # -- several Codex windows in one directory ---------------------------
+
+    RESET = 1700003600
+
+    def _cli(self, pid):
+        return {"pid": pid, "app": "codex", "tty": f"/dev/pts/{pid}",
+                "comm": "codex", "cwd": "/w", "starttime": "99"}
+
+    def _rollout(self, td, name, resets=None, mtime=None, **meta):
+        """Rollout file; resets=None writes a normally completed turn."""
+        path = os.path.join(td, f"rollout-{name}.jsonl")
+        err = {"error": {"codex_error_info": "usage_limit_exceeded"}} \
+            if resets else {}
+        lines = [
+            {"type": "session_meta", "payload": {
+                "id": name, "cwd": "/w", "thread_source": "user",
+                "originator": "codex-tui", **meta}},
+            {"payload": {"type": "token_count", "rate_limits": {
+                "primary": {"used_percent": 99.0,
+                            "resets_at": resets or self.RESET},
+                "secondary": {"used_percent": 47.0}}}},
+            # Codex 0.180 writes this empty snapshot right before the stop
+            {"payload": {"type": "token_count", "rate_limits": {
+                "limit_id": "premium", "primary": None,
+                "secondary": None}}},
+            {"payload": {"type": "task_complete", **err}}]
+        with open(path, "w") as f:
+            f.writelines(json.dumps(l) + "\n" for l in lines)
+        if mtime:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def _shared(self, td, agents, deliver=None, targets=None,
+                instances=()):
+        """(ctx, state, poll, fire) driving the real rollout parser."""
+        import types
+        import unittest.mock as mock
+        ca = ct._load_wrapper_module()
+        self.sent = []
+
+        def _deliver(cwd, text, resets, thread_id=None, **k):
+            self.sent.append(thread_id)
+            return (deliver or "sent"), thread_id
+        ca.codex_socket_deliver_default = _deliver
+        ctx = types.SimpleNamespace(
+            ca=ca, schedules={}, seen_resets={}, last_poll=[0.0],
+            state_dir=td, sessions_dir=td, min_delay=180, max_delay=600,
+            cwd_multi_warned={}, gui_probe={"thread": None, "box": None},
+            noreset_cwd={}, awaiting={})
+        state = {"enabled": True, "apps": {}, "focused_typing": False,
+                 "instances": list(instances),
+                 "targets": targets if targets is not None else {
+                     f"unwrapped:{a['pid']}:99": True for a in agents}}
+
+        def poll(now):
+            ctx.last_poll[0] = 0.0
+            with mock.patch.object(ct, "notify", lambda *a: None), \
+                    mock.patch.object(ct, "proc_start_epoch",
+                                      return_value=1000.0):
+                ct._poll_unwrapped(ctx, state, agents, now)
+
+        def fire(now):
+            with mock.patch.object(ct, "notify", lambda *a: None), \
+                    mock.patch.object(ct, "proc_start_epoch",
+                                      return_value=1000.0), \
+                    mock.patch.object(ct, "unwrapped_agents",
+                                      return_value=agents), \
+                    mock.patch.object(ct, "tiocsti_inject") as inject:
+                for _ in range(100):
+                    ct._fire_due(ctx, state, now)
+                    if not any(s["fire"] <= now
+                               for s in ctx.schedules.values()):
+                        break
+                    time.sleep(0.01)
+                inject.assert_not_called()
+        return ctx, state, poll, fire
+
+    def test_shared_cwd_sends_to_stopped_thread_only(self):
+        # 2026-12-31: opening a second Codex window in the directory
+        # disabled scheduling, so the stopped one was never continued.
+        with tempfile.TemporaryDirectory() as td:
+            self._rollout(td, "stopped", self.RESET, mtime=5000)
+            self._rollout(td, "idle", mtime=6000)  # newest = other window
+            ctx, _s, poll, fire = self._shared(
+                td, [self._cli(1), self._cli(2)])
+            poll(self.RESET - 60)
+            self.assertEqual([s["thread_id"] for s in
+                              ctx.schedules.values()], ["stopped"])
+            fire(self.RESET + 601)
+            self.assertEqual(self.sent, ["stopped"])
+            poll(self.RESET + 700)  # still reads stopped: never resend
+            self.assertEqual(ctx.schedules, {})
+
+    def test_shared_cwd_both_stopped_each_sent_once(self):
+        # The limit is account-wide: both stop at the same resets_at.
+        with tempfile.TemporaryDirectory() as td:
+            self._rollout(td, "a", self.RESET, mtime=5000)
+            self._rollout(td, "b", self.RESET, mtime=6000)
+            agents = [self._cli(1), self._cli(2)]
+            ctx, _s, poll, fire = self._shared(td, agents)
+            poll(self.RESET - 60)
+            fire(self.RESET + 601)
+            self.assertEqual(sorted(self.sent), ["a", "b"])
+            # restart + one window closed: persisted episodes still hold
+            saved = ct.load_tray_state(td)["seen_resets"]
+            ctx, _s, poll, fire = self._shared(td, agents[:1])
+            ctx.seen_resets.update({k: set(v) for k, v in saved.items()})
+            poll(self.RESET + 700)
+            self.assertEqual(ctx.schedules, {})
+
+    def test_second_window_opened_while_pending(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._rollout(td, "stopped", self.RESET, mtime=5000)
+            agents = [self._cli(1)]
+            ctx, state, poll, fire = self._shared(td, agents)
+            poll(self.RESET - 60)
+            agents.append(self._cli(2))
+            state["targets"]["unwrapped:2:99"] = True
+            self._rollout(td, "idle", mtime=6000)
+            poll(self.RESET - 50)
+            fire(self.RESET + 601)
+            self.assertEqual(self.sent, ["stopped"])
+
+    def test_thread_left_with_new_is_not_revived(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._rollout(td, "left", self.RESET, mtime=5000)
+            ctx, _s, poll, fire = self._shared(td, [self._cli(1)])
+            poll(self.RESET - 60)
+            self.assertEqual(len(ctx.schedules), 1)
+            self._rollout(td, "fresh", mtime=6000)  # user ran /new
+            fire(self.RESET + 601)
+            self.assertEqual(self.sent, [])
+            self.assertEqual(ctx.schedules, {})
+
+    def test_borrowed_reset_is_not_the_next_window(self):
+        ca = ct._load_wrapper_module()
+        stop = "2023-11-14T23:00:00+00:00"  # RESET - 800s
+
+        def snap(resets):
+            return {"payload": {"type": "token_count", "rate_limits": {
+                "primary": {"used_percent": 5.0, "resets_at": resets}}}}
+        with tempfile.TemporaryDirectory() as td:
+            path = self._rollout(td, "stopped", self.RESET)
+            with open(path) as f:
+                rows = [json.loads(l) for l in f]
+            rows.pop(1)  # started while capped: no reset of its own
+            rows[-1]["timestamp"] = stop
+            with open(path, "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in rows)
+            os.utime(path, (5000, 5000))
+            peer = self._rollout(td, "peer")
+            with open(peer, "a") as f:
+                f.write(json.dumps(snap(self.RESET + 18000)) + "\n")
+            os.utime(peer, (6000, 6000))
+            self.assertEqual(
+                [(t[0], t[2]) for t in ca.find_stopped_threads(
+                    td, "/w", 2, now=self.RESET)],
+                [("stopped", self.RESET)])
+
+    def test_window_closed_at_fire_time_reschedules(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._rollout(td, "stopped", self.RESET, mtime=5000)
+            agents = [self._cli(1), self._cli(2)]
+            ctx, _s, poll, fire = self._shared(td, agents)
+            poll(self.RESET - 60)
+            agents[:] = [a for a in agents if a["pid"] not in ctx.schedules]
+            fire(self.RESET + 601)
+            self.assertEqual(self.sent, [])
+            poll(self.RESET + 610)
+            self.assertEqual(len(ctx.schedules), 1)
+
+    def test_shared_cwd_never_types_into_a_pts(self):
+        # The pts of the slot may show the other thread.
+        with tempfile.TemporaryDirectory() as td:
+            self._rollout(td, "stopped", self.RESET, mtime=5000)
+            ctx, _s, poll, fire = self._shared(
+                td, [self._cli(1), self._cli(2)], deliver="not_sent_safe")
+            poll(self.RESET - 60)
+            fire(self.RESET + 601)  # asserts tiocsti_inject not called
+            self.assertEqual(self.sent, ["stopped"])
+            self.assertEqual(ctx.schedules, {})
+
+    def test_shared_cwd_refused_when_disarmed_or_wrapped(self):
+        agents = [self._cli(1), self._cli(2)]
+        with tempfile.TemporaryDirectory() as td:
+            self._rollout(td, "stopped", self.RESET, mtime=5000)
+            for kw in ({"targets": {"unwrapped:1:99": True,
+                                    "unwrapped:2:99": False}},
+                       {"instances": [{"app": "codex", "cwd": "/w"}]}):
+                ctx, _s, poll, _f = self._shared(td, agents, **kw)
+                poll(self.RESET - 60)
+                self.assertEqual(ctx.schedules, {}, kw)
+
+    def test_stopped_threads_scope(self):
+        ca = ct._load_wrapper_module()
+        with tempfile.TemporaryDirectory() as td:
+            self._rollout(td, "abandoned", self.RESET, mtime=4000)
+            self._rollout(td, "live", self.RESET, mtime=5000)
+            self._rollout(td, "gui", self.RESET, mtime=6000,
+                          originator="Codex Desktop")
+            self._rollout(td, "sub", self.RESET, mtime=7000,
+                          thread_source="subagent")
+
+            def ids(windows, now=self.RESET):
+                return [t[0] for t in ca.find_stopped_threads(
+                    td, "/w", windows, now=now)]
+            self.assertEqual(ids(1), ["live"])
+            self.assertEqual(ids(2), ["live", "abandoned"])
+            self.assertEqual(ids(1, self.RESET + 90000), [])  # >24h old
+
+    def test_cli_latch_clears_on_own_rollout(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = self._rollout(td, "t", self.RESET, mtime=5000)
+            ctx, _s, poll, _f = self._shared(td, [self._cli(1)])
+            ctx.seen_resets["thread:t"] = {"__noreset_blocked__"}
+            ctx.noreset_cwd[1] = {"cwd": "/w", "path": path,
+                                  "skey": "thread:t"}
+            poll(self.RESET - 60)
+            self.assertIn("__noreset_blocked__", ctx.seen_resets["thread:t"])
+            self._rollout(td, "t", mtime=6000)  # turn completed normally
+            poll(self.RESET - 50)
+            self.assertEqual(ctx.seen_resets["thread:t"], set())
+            self.assertEqual(ctx.noreset_cwd, {})
+
+    def test_headless_exec_is_not_a_window(self):
+        for cmd in ("codex exec fix it", "codex -C /w exec fix it",
+                    "codex -s read-only exec x"):
+            self.assertIsNone(ct.classify_app("codex", cmd, True), cmd)
+
+    def test_gui_probe_noreset_after_reset(self):
+        # Once usage is allowed again the RPC epoch is the NEXT window.
+        import types
+        client = types.SimpleNamespace(
+            call=lambda *a: {"ordinaryUsageAllowed": True, "rateLimits": {
+                "primary": {"resetsAt": 9999}}}, close=lambda: None)
+        stub = types.SimpleNamespace(
+            CodexSocket=lambda: client,
+            _stopped_candidates=lambda *a, **k: (
+                ["t1"], False, {"cwd": "/w", "path": "/r"}),
+            reset_from_rollout_file=lambda p: "__usage_noreset__:5")
+        box = {}
+        ct._gui_probe_worker(stub, "/s", "/nonexistent", 1, "9", box)
+        self.assertEqual(box["resets"], "__usage_noreset__:5")
+
+    def test_tray_state_not_rewritten_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            ct.save_tray_state(td, {"1:2": {3}})
+            path = os.path.join(td, "tray-state.json")
+            ino = os.stat(path).st_ino
+            ct.save_tray_state(td, {"1:2": {3}})
+            self.assertEqual(os.stat(path).st_ino, ino)
+            ct.save_tray_state(td, {"1:2": {4}})
+            self.assertEqual(ct.load_tray_state(td)["seen_resets"],
+                             {"1:2": [4]})
 
     def test_deliver_no_method_available(self):
         import shutil

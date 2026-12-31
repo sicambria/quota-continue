@@ -364,7 +364,8 @@ def _payload_of(obj):
     return pl if isinstance(pl, dict) else {}
 
 
-def _latest_primary_resets(lines):
+def _latest_primary_resets(lines, lo, hi):
+    """Newest primary resets_at within [lo, hi], else None."""
     for line in reversed(lines):
         if '"rate_limits"' not in line:
             continue
@@ -377,7 +378,7 @@ def _latest_primary_resets(lines):
         primary = rl.get("primary")
         if isinstance(primary, dict) and primary.get("resets_at"):
             got = _epoch_or_none(primary["resets_at"])
-            if got is not None:
+            if got is not None and lo <= got <= hi:
                 return got
     return None
 
@@ -497,7 +498,13 @@ def find_codex_reset(sessions_dir, cwd, min_mtime=None):
     candidates = _codex_matching_rollouts(sessions_dir, cwd, min_mtime)
     if not candidates:
         return None
-    result = _reset_from_lines(candidates[0][1].splitlines())
+    return _candidate_reset(candidates, 0)
+
+
+def _candidate_reset(candidates, index):
+    """Reset of candidates[index], borrowing an epoch from its peers when
+    its own rollout has none."""
+    result = _reset_from_lines(candidates[index][1].splitlines())
     if isinstance(result, str):  # USAGE_NORESET: stopped, no resets_at here
         # Borrow the newest primary resets_at from any matching recent
         # rollout — but only a near/future one: a stale borrowed epoch
@@ -508,18 +515,52 @@ def find_codex_reset(sessions_dir, cwd, min_mtime=None):
         # wall-clock passed the borrow floor (#6).
         _suf = result.rsplit(":", 1)[-1]
         _stop_ref = int(_suf) if _suf.isdigit() else None
-        borrow_floor = (_stop_ref - 600) if _stop_ref is not None \
-            else time.time() - 600
-        for _path, tail in candidates[1:]:
-            resets = _latest_primary_resets(tail.splitlines())
-            if resets and resets >= borrow_floor:
+        # At most one 5h window after the stop: a peer that kept running
+        # already reports the NEXT window's reset.
+        _ref = _stop_ref if _stop_ref is not None else time.time()
+        for _path, tail in candidates[:index] + candidates[index + 1:]:
+            resets = _latest_primary_resets(
+                tail.splitlines(), _ref - 600, _ref + 5 * 3600 + 60)
+            if resets:
                 return resets
         if _stop_ref is not None:
             return result  # already keyed by stop epoch
         # Key by the stopped file's mtime so each distinct stop is its
         # own episode (a bare sentinel would block later NORESET stops).
-        return f"{USAGE_NORESET}:{int(_mtime(candidates[0][0]))}"
+        return f"{USAGE_NORESET}:{int(_mtime(candidates[index][0]))}"
     return result
+
+
+def find_stopped_threads(sessions_dir, cwd, windows=1, min_mtime=None,
+                         now=None):
+    """[(thread_id, rollout_path, resets)] stopped by the 5h limit in cwd.
+
+    Only the newest `windows` CLI threads are considered (one per open
+    Codex window), so threads abandoned earlier are not revived. The
+    thread id makes delivery exact when several windows share a cwd.
+    """
+    now = time.time() if now is None else now
+    candidates = _codex_matching_rollouts(sessions_dir, cwd, min_mtime)
+    out = []
+    considered = 0
+    for i, (path, _tail) in enumerate(candidates):
+        try:
+            with open(path, "rb") as f:
+                meta = _payload_of(json.loads(f.readline()))
+        except (OSError, ValueError):
+            continue
+        if meta.get("originator") in GUI_ORIGINATORS:
+            continue  # belongs to the Codex GUI, not to a terminal window
+        if considered >= windows:
+            break
+        considered += 1
+        resets = _candidate_reset(candidates, i)
+        if resets is None or not meta.get("id"):
+            continue
+        if isinstance(resets, int) and resets < now - 86400:
+            continue  # ancient stop, not a live limit
+        out.append((meta["id"], path, resets))
+    return out
 
 
 def reset_from_rollout_file(path):
@@ -761,7 +802,8 @@ def codex_socket_deliver(call, cwd, text, resets_at, allow_early=False,
         # episode as 'unknown'. Method-not-found proves the socket
         # path can never work -> safe to fall back to typing.
         code = e.args[0].get("code") if e.args and isinstance(e.args[0], dict) else None
-        if code == -32601:
+        if code == -32601 or (thread_id and code in (-32600, -32602)):
+            # Method missing, or the server does not know this thread.
             return "not_sent_safe", repr(e)
         return "retry", repr(e)
     except Exception as e:
@@ -1206,8 +1248,13 @@ class Wrapper:
             if not _base.startswith("codex"):
                 continue
             _toks = {p.lower() for p in parts[1:]}
+            _exe = parts[0].lower()
+            if "codex-desktop" in _exe or "codex-app" in _exe \
+                    or ".asar" in _exe:
+                continue  # Codex GUI: its process cwd means nothing
             if "codex-code-mode" in _base or "app-server" in _toks \
-                    or "mcp-server" in _toks or "exec" in _toks:
+                    or "mcp-server" in _toks or "exec" in _toks \
+                    or parts[1:2] == ["e"]:
                 continue  # daemon/headless host, not an interactive
                 # session (B1: `codex app-server` outliving its
                 # launcher must not disable this wrapper)
