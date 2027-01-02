@@ -1,0 +1,2 @@
+# One check per line, as name: command. They run in order, from the repository root.
+tests: python3 -m unittest discover -s tests
